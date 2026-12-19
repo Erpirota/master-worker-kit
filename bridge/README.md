@@ -1,0 +1,115 @@
+# Master-Worker MCP Bridge
+
+Windows-native MCP server (`master-worker`) and CLI that allow any MCP client acting as **Master** to delegate planning and execution tasks to any of three headless **Worker** CLIs through one persistent job system:
+
+- `antigravity` — Antigravity CLI (`agy.exe`)
+- `claude` — Claude Code CLI (`claude.exe`)
+- `codex` — OpenAI Codex CLI (`codex.exe`)
+
+Built on the Python standard library plus `mcp` 2.x.
+
+---
+
+## Architecture
+
+```text
+Master (any MCP client)
+  │  worker_plan / worker_execute / worker_poll / worker_cancel
+  ▼
+MCP Server (`server.py` -> `bridgecore.Bridge`)
+  │  stateless in RAM; persists job dir & locks in %LOCALAPPDATA%\master-worker-bridge
+  │  spawns short-lived bootstrap.py (breaks parent-PID tree kills)
+  ▼
+Runner (`runner.py`, one independent process per job)
+  │  owns the Worker process tree via a Windows Job Object (KILL_ON_JOB_CLOSE)
+  │  writes heartbeat.json, enforces timeout & cancel.request, writes result.json
+  ▼
+Worker CLI (`agy.exe` | `claude.exe` | `codex.exe`)
+```
+
+### Key Guarantees
+
+- **One Active Job per Directory**: Overlapping working directories (same path, parent, or child) share one lock across all Workers.
+- **Per-Worker Session Isolation**: Sessions live in `%LOCALAPPDATA%\master-worker-bridge\sessions.json` with shape `{worker: {normalized_dir: conversation_id}}`. Sessions of different Workers on the same directory never mix.
+- **Read-Only Planning with Persistent Snapshot Guard**: `worker_plan` passes CLI read-only flags where available and takes a `DirectorySnapshot` before launching the Worker, automatically reverting any created, modified, or deleted files (including on restart if the bridge dies mid-turn). Caches and dependencies are never copied. Build directories (`build`, `dist`, `out`, `bin`, `obj`, `target`, `venv`, `env`, `coverage`) are skipped only when git ignores them or they contain `CACHEDIR.TAG` or `pyvenv.cfg`. Other git-ignored files, such as `.env`, stay protected. A copy above `MASTER_WORKER_SNAPSHOT_MAX_MB` (default 1024) is refused before it starts. Symbolic links and junctions are never followed. Created and modified files are moved to `reverted\` in the job directory, not destroyed, because the user may have changed them during the turn.
+- **No Recursive Delegation**:
+  1. MCP servers are disabled for `claude` (`--strict-mcp-config`) and `codex` (`-c mcp_servers.<name>.enabled=false` from `$CODEX_HOME/config.toml`).
+  2. `Bridge.execute` and `Bridge.plan` walk the Windows process tree (`CreateToolhelp32Snapshot` with creation-time verification against PID reuse) and refuse calls originating inside a `RUNNING` Worker's process tree. They also refuse when `MASTER_WORKER_ACTIVE_JOB`, which the runner sets for its Worker, names a job that is still `RUNNING`.
+  3. All Worker prompts instruct the agent to act strictly as Worker even if global instructions (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) assign it the Master role.
+- **Clean Worker Environment**: Master session variables (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `CODEX_THREAD_ID`, `CLAUDE_CODE_*` session prefixes, `CODEX_SANDBOX*`) are stripped before launching the Worker while keeping authentication and provider variables intact.
+- **Direct `.exe` Execution Only**: `.cmd`, `.bat`, and `.ps1` shims are never executed so `cmd.exe` quoting can never corrupt or interpret prompt text. Override paths via `MASTER_WORKER_ANTIGRAVITY_PATH`, `MASTER_WORKER_CLAUDE_PATH`, or `MASTER_WORKER_CODEX_PATH`.
+
+---
+
+## Exposed MCP Tools
+
+| Tool | Purpose | Notes |
+|---|---|---|
+| `worker_plan` | Synchronous read-only architectural analysis and planning. | Required: `worker` (`"antigravity"` \| `"claude"` \| `"codex"`), `task` and an absolute `working_dir`. Protected by `DirectorySnapshot` rollback. Stores `conversation_id` for `continue_session=True`. |
+| `worker_execute` | Asynchronous task execution (code, tests, build, up to 3 self-repair attempts). | Required: `worker`, `task` and an absolute `working_dir`. Returns `job_id` immediately. Supports `continue_session`, `conversation_id`, `use_sandbox` (`codex` only, refused for the others), `timeout_seconds` (default 900), `prompt_transport` (`"auto"` \| `"argv"` \| `"file"`), and telemetry metadata. |
+| `worker_poll` | Returns state, heartbeat progress, and terminal `WORKER RESULT`. | `wait_seconds` supports long-polling (0 to 300s). Repeat until `State` is no longer `RUNNING`. |
+| `worker_cancel` | Requests cancellation of a `RUNNING` job. | Runner terminates the entire Worker Job Object tree; state becomes `CANCELLED`. |
+| `worker_jobs` | Lists persistent jobs, newest first. | Optional filters: `state`, `working_dir`, `limit` (default 10, max 200). |
+| `worker_jobs_cleanup` | Deletes old terminal job directories. | `dry_run=True` by default; `older_than_days` default 30 (min 1). Synchronizes telemetry ledger before deleting. |
+| `worker_status` | Checks every Worker CLI concurrently (`--version`), job store counts, per-Worker statistics, recovery summary, and cached sessions. | Reports `ONLINE` if at least one Worker CLI works. |
+
+---
+
+## Job Store & Lifecycle
+
+Store root: `%LOCALAPPDATA%\master-worker-bridge\`
+
+Each job resides in `jobs\<job_id>\`:
+
+| File | Writer | Contents |
+|---|---|---|
+| `request.json`, `prompt.txt` | bridge | Worker name, kind, parameters, and full UTF-8 prompt. |
+| `bootstrap.json`, `bootstrap.log` | bootstrapper | Detached runner PID + creation time, pinned bootstrapper PID flag. |
+| `status.json` | runner / recovery | State, phase, `runner` and `worker_process` `(pid, creation_time)`, exit info. |
+| `heartbeat.json` | runner | Beat every ~5s: elapsed time, stdout/stderr byte sizes, `worker_alive`. |
+| `result.json` | runner / recovery | Terminal state, `worker_status`, `conversation_id`, `transport` details, `telemetry`, response text. |
+| `stdout.log`, `stderr.log`, `runner.log` | Worker / runner | Streamed raw output logs (never buffered in memory). |
+| `snapshot\`, `snapshot.json`, `rollback.json`, `reverted\` | bridge | Plans only: workspace copy (deleted after the rollback), its manifest, the rollback record, and the files it took away. |
+| `cancel.request` | bridge | Persistent cancellation signal read by the runner loop. |
+
+### Job States
+
+| State | Meaning |
+|---|---|
+| `RUNNING` | Runner is alive (or within startup grace / `worker_orphaned` if runner died while Worker still lives). |
+| `SUCCEEDED` | Worker CLI turn finished cleanly; inspect `Status` (`SUCCESS`, `FAILED`, `BLOCKED`, `NEEDS_MASTER_DECISION`, or `NOT_DECLARED` when the Worker ended without a `WORKER RESULT` block). |
+| `WORKER_FAILED` | Worker CLI exited non-zero, produced unparsable/empty output, or failed transport validation. |
+| `TIMED_OUT` | Exceeded `timeout_seconds`; runner terminated the Worker process tree. |
+| `CANCELLED` | Terminated on `worker_cancel`. |
+| `CRASHED` | Runner died without leaving a valid `result.json`; settled conservatively by recovery. |
+
+### Recovery & Windows Job Objects
+
+The MCP server holds no in-memory job state. On startup and on every `worker_poll`, `RUNNING` jobs are verified by `(pid, creation_time)` against the Windows process table. Because `bootstrap.py` spawns `runner.py` and exits immediately (while gifting `runner.py` a non-inheritable handle to keep the bootstrapper PID pinned against reuse), host parent-PID tree kills (`taskkill /T`) targeting the MCP server do not kill active runners. Meanwhile, each runner places its Worker CLI in a dedicated Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, ensuring zero orphan processes if a runner crashes, cancels, or times out.
+
+---
+
+## Telemetry
+
+- **`telemetry` block in `result.json`**: Records normalized `num_turns`, `usage` (`input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_tokens`; unknown values are `null`, never `0`), character lengths, and stream byte counts.
+- **Append-only Ledger**: `<store_root>\telemetry\jobs.jsonl` records 34 metadata-only keys (including `kind` and `worker`; never prompts, responses, or full directory paths) under a byte-range file lock with deduplication on read. `python bridge.py --stats` and `worker_status` summarize it per Worker; the rework share counts only jobs started with `round`.
+
+---
+
+## Module Layout
+
+- `server.py` — MCP server (`master-worker`) exposing `worker_*` tools.
+- `bridgecore.py` — Core job orchestration, session map, `DirectorySnapshot`, prompts, and formatting.
+- `workers.py` — `AntigravityWorker`, `ClaudeWorker`, `CodexWorker` adapters and environment sanitizer.
+- `runner.py` — Independent per-job runner process.
+- `bootstrap.py` — Short-lived intermediate launcher isolating runner parent PIDs.
+- `jobstore.py` — Atomic JSON persistence, directory locks, conservative crash recovery, and cleanup.
+- `winjob.py` — `ctypes` Windows Job Objects, suspended process creation, and Toolhelp32 ancestor walk.
+- `telemetry.py` — Usage normalization, metadata validation, and `jobs.jsonl` ledger.
+- `bridge.py` — Standalone CLI client (`python bridge.py --worker <name> ...`).
+
+Run tests from `bridge\`:
+
+```powershell
+python -m pytest -q
+```

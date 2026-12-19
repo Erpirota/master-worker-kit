@@ -1,0 +1,21 @@
+{
+ "type": "result",
+ "subtype": "success",
+ "is_error": false,
+ "api_error_status": null,
+ "session_id": "11111111-2222-4333-8444-555555555555",
+ "num_turns": 2,
+ "duration_ms": 1833,
+ "result": "MANGO",
+ "permission_denials": [],
+ "terminal_reason": "completed",
+ "usage": {
+  "input_tokens": 4,
+  "cache_creation_input_tokens": 5322,
+  "cache_read_input_tokens": 11807,
+  "output_tokens": 99,
+  "output_tokens_details": {
+   "thinking_tokens": 0
+  }
+ }
+}

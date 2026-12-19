@@ -1,0 +1,140 @@
+# Master → Worker kit
+
+Let one coding AI manage another. The **Master** handles requirements, architecture and review. The **Worker** implements, tests and fixes its own errors. Any of the three can play either role:
+
+| Master ↓ / Worker → | Antigravity | Claude Code | Codex |
+|---|---|---|---|
+| **Claude Code** | ✓ | ✓ | ✓ |
+| **Codex** | ✓ | ✓ | ✓ |
+| **Antigravity** | ✓ | ✓ | ✓ |
+
+The main idea: a Worker's `SUCCESS` is a claim, not proof. The Master re-runs the checks before accepting anything.
+
+## What's inside
+
+| Folder | Content |
+|---|---|
+| `skills/` | Five skills for the Master |
+| `bridge/` | MCP server that runs the Worker's CLI as a persistent background job |
+| `templates/MASTER.md` | Global instructions for the Master, the same for every client |
+
+| Skill | Purpose |
+|---|---|
+| `requirements-analysis` | Turn a vague request into verifiable acceptance criteria |
+| `architecture-review` | Challenge a design before delegating, check for drift afterwards |
+| `project-planning` | Split a large project into milestones with regression gates |
+| `master-delegation` | Decide what to delegate, to which Worker, and write a self-contained brief |
+| `worker-acceptance` | Verify the result independently: APPROVE, REWORK, BLOCKED or NEEDS_MASTER_DECISION |
+
+## Security: read this first
+
+`worker_execute` starts the Worker's CLI **with permission prompts turned off**, because nobody is there to answer them. The Worker can edit files and run commands in your account without asking.
+
+- Use it only on projects you trust, under version control, with a clean working tree.
+- `use_sandbox=True` works with Codex only: its sandbox blocks writes outside the project, except in the temporary folder. The bridge refuses the option for the others instead of giving false protection. Claude Code has no sandbox on native Windows, and in our tests Antigravity's did not stop writes outside the project.
+- `worker_plan` is for analysis. Claude gets read-only tools and Codex a read-only sandbox. For every Worker, files changed in the working directory are restored after the turn. Changes outside that directory, in `.git`, behind links, or in caches and build output, are not.
+- **Do not edit the project while a plan is running.** The bridge cannot tell your changes from the Worker's and reverts both. The reverted versions are kept in the job folder, and the result says where.
+- `worker_execute` is never rolled back. If a job is cancelled, times out or crashes, check the working tree before going on.
+- Each Worker uses its own account, limits and credits.
+
+### What is stored on your computer
+
+Jobs are saved in `%LOCALAPPDATA%\master-worker-bridge`: prompts, Worker answers, logs and project paths, as plain text. During a plan this also includes a temporary copy of the project, `.env` files included. The bridge itself sends nothing over the network; the Worker's CLI sends your code to its own provider, as it always does.
+
+Nothing is deleted automatically. Use `worker_jobs_cleanup`, or delete the folder when no job is running.
+
+### No delegation loops
+
+A Worker also reads your global instructions, which may tell it that it is the Master. To stop it from delegating again, the bridge tells it that it is the Worker, starts Claude and Codex Workers without your MCP servers, and refuses calls coming from inside a running Worker. It recognises them by the process tree and by a variable set for the Worker.
+
+Antigravity can start MCP servers from a shared background process, where that last check may not see them. There the protection is the prompt and the lock that allows one job per directory.
+
+## Requirements
+
+- Windows (the bridge uses Windows Job Objects)
+- Python 3.14, the only version tested so far. Older ones may work, but not below 3.11
+- The CLIs you want to use, installed and signed in: `claude`, `codex`, `agy`
+
+If a CLI is not found, set `MASTER_WORKER_CLAUDE_PATH`, `MASTER_WORKER_CODEX_PATH` or `MASTER_WORKER_ANTIGRAVITY_PATH` to its `.exe`.
+
+The skills are plain Markdown and work on any system, but they refer to the bridge's tools.
+
+## Install
+
+Run in PowerShell from the root of this repository, then follow the section for each client you want to use as **Master**. Copying overwrites skills with the same name.
+
+```powershell
+python -m pip install -r bridge/requirements.txt
+```
+
+**Claude Code**
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
+Copy-Item -Recurse -Force skills\* "$HOME\.claude\skills\"
+claude mcp add --scope user master-worker -- python "$PWD\bridge\server.py"
+```
+
+Add `templates/MASTER.md` to `~/.claude/CLAUDE.md`.
+
+**Codex**
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.agents\skills" | Out-Null
+Copy-Item -Recurse -Force skills\* "$HOME\.agents\skills\"
+codex mcp add master-worker -- python "$PWD\bridge\server.py"
+```
+
+Add `templates/MASTER.md` to `~/.codex/AGENTS.md`.
+
+**Antigravity**
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.gemini\config\skills" | Out-Null
+Copy-Item -Recurse -Force skills\* "$HOME\.gemini\config\skills\"
+agy mcp add master-worker python "$PWD\bridge\server.py"
+```
+
+Add `templates/MASTER.md` to `~/.gemini/GEMINI.md`.
+
+In each copy, set the `Default Worker` line. Then restart the client and ask it to call `worker_status`.
+
+To uninstall, run `claude mcp remove --scope user master-worker`, `codex mcp remove master-worker` or `agy mcp remove master-worker`, then delete the five skill folders, the text you added and `%LOCALAPPDATA%\master-worker-bridge`.
+
+## Use
+
+Ask in plain language, for example:
+
+> Add CSV export to this project. Use Codex as the Worker.
+
+1. The Master analyses the request and sets the acceptance criteria.
+2. `worker_plan` returns a plan, which the Master reviews.
+3. `worker_execute` starts the job and returns a `job_id`.
+4. `worker_poll` is called until the job ends.
+5. The Master verifies the result, then approves it or sends rework to the same session.
+
+To run two jobs at once, give each its own `git worktree`: the bridge allows one job per directory, subdirectories included.
+
+`worker_status` also compares the Workers on your own past jobs: claimed success, rework rounds, average time and tokens. From a terminal: `python bridge/bridge.py --stats`.
+
+### Large projects
+
+`worker_plan` copies the project first, so it can undo changes. Caches and dependencies such as `node_modules` are left out. Build folders such as `target`, `build` or `bin` are left out when Git ignores them. Above 1 GB the plan is refused with the largest folders listed; to change the limit, set `MASTER_WORKER_SNAPSHOT_MAX_MB`.
+
+Bridge internals are documented in [`bridge/README.md`](bridge/README.md).
+
+## Tests
+
+```powershell
+python -m pip install pytest
+cd bridge
+python -m pytest -q
+```
+
+The tests use fake CLIs, so they need no account and spend no credits.
+
+This is an unofficial project, not affiliated with Anthropic, OpenAI or Google.
+
+## License
+
+[MIT](LICENSE)
