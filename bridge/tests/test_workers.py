@@ -33,6 +33,11 @@ def wait_for(predicate, timeout=20.0, interval=0.05):
     return predicate()
 
 
+def home_expander(home):
+    """Stand-in for os.path.expanduser: only a leading ~ is the home (short names like RUNNER~1 are not)."""
+    return lambda p: home + p[1:] if p.startswith("~") else p
+
+
 def touch(path: str, content: bytes = b"MZ") -> str:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
@@ -191,7 +196,7 @@ class CommandConstructionTests(WorkersUnitTestCase):
             return real_open(file, *args, **kwargs)
 
         w = workers.get_worker("codex")
-        with mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_user_home)), \
+        with mock.patch("os.path.expanduser", side_effect=home_expander(fake_user_home)), \
                 mock.patch("builtins.open", side_effect=tracking_open):
             cmd = w.build_command(self._req("codex"), "PROMPT", "argv", "C:\\job")
 
@@ -201,7 +206,7 @@ class CommandConstructionTests(WorkersUnitTestCase):
         # And when CODEX_HOME is unset, ~/.codex/config.toml (in the fake home) IS used
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CODEX_HOME", None)
-            with mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_user_home)):
+            with mock.patch("os.path.expanduser", side_effect=home_expander(fake_user_home)):
                 cmd_default = w.build_command(self._req("codex"), "PROMPT", "argv", "C:\\job")
         self.assertIn("mcp_servers.leaked_from_user_home.enabled=false", cmd_default)
 
@@ -432,7 +437,7 @@ class ExecutableLookupTests(WorkersUnitTestCase):
             touch(os.path.join(bin_dir, f"{cli}.ps1"), b"echo hi\n")
         env, fake_home = self._clean_lookup_env(bin_dir)
         with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
+                mock.patch("os.path.expanduser", side_effect=home_expander(fake_home)):
             for worker_name, expected_var in (
                 ("antigravity", "MASTER_WORKER_ANTIGRAVITY_PATH"),
                 ("claude", "MASTER_WORKER_CLAUDE_PATH"),
@@ -461,18 +466,18 @@ class ExecutableLookupTests(WorkersUnitTestCase):
             with self.subTest(worker=worker_name):
                 w = workers.get_worker(worker_name)
                 with mock.patch.dict(os.environ, {**env, var: custom_exe}, clear=False), \
-                        mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
+                        mock.patch("os.path.expanduser", side_effect=home_expander(fake_home)):
                     self.assertEqual(w.resolve(), custom_exe)
 
                 # Non-.exe override -> immediate BridgeError even though valid .exe is on PATH
                 with mock.patch.dict(os.environ, {**env, var: bad_cmd}, clear=False), \
-                        mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
+                        mock.patch("os.path.expanduser", side_effect=home_expander(fake_home)):
                     with self.assertRaisesRegex(BridgeError, var):
                         w.resolve()
 
                 # Missing .exe override -> immediate BridgeError, no fallback
                 with mock.patch.dict(os.environ, {**env, var: missing_exe}, clear=False), \
-                        mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
+                        mock.patch("os.path.expanduser", side_effect=home_expander(fake_home)):
                     with self.assertRaisesRegex(BridgeError, var):
                         w.resolve()
 
@@ -484,7 +489,7 @@ class ExecutableLookupTests(WorkersUnitTestCase):
         w = workers.get_worker("antigravity")
 
         with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
+                mock.patch("os.path.expanduser", side_effect=home_expander(fake_home)):
             # Falls back to PATH when %LOCALAPPDATA%\agy\bin\agy.exe is absent
             self.assertEqual(w.resolve(), path_exe)
             # Known location in %LOCALAPPDATA% wins over PATH
@@ -500,7 +505,7 @@ class ExecutableLookupTests(WorkersUnitTestCase):
         w = workers.get_worker("claude")
 
         with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
+                mock.patch("os.path.expanduser", side_effect=home_expander(fake_home)):
             # 3rd priority: next to npm shim
             self.assertEqual(w.resolve(), npm_exe)
             # 2nd priority: ~\.local\bin\claude.exe wins over npm shim
@@ -526,7 +531,7 @@ class ExecutableLookupTests(WorkersUnitTestCase):
         w = workers.get_worker("codex")
 
         with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
+                mock.patch("os.path.expanduser", side_effect=home_expander(fake_home)):
             # Only hidden leftovers exist -> error
             with self.assertRaises(BridgeError):
                 w.resolve()
@@ -830,7 +835,7 @@ class MultiWorkerEndToEndTests(unittest.TestCase):
         }
         fake_home = os.path.join(self.tmp, "empty_home")
         with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
+                mock.patch("os.path.expanduser", side_effect=home_expander(fake_home)):
             partial = prod_bridge.health()
         self.assertTrue(partial["online"])
         self.assertTrue(partial["workers"]["claude"]["ok"])
@@ -840,7 +845,7 @@ class MultiWorkerEndToEndTests(unittest.TestCase):
         # If none is found, status is DEGRADED (online=False)
         env["MASTER_WORKER_CLAUDE_PATH"] = ""
         with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch("os.path.expanduser", side_effect=lambda p: p.replace("~", fake_home)):
+                mock.patch("os.path.expanduser", side_effect=home_expander(fake_home)):
             degraded = prod_bridge.health()
         self.assertFalse(degraded["online"])
         self.assertIn("DEGRADED", bridgecore.format_health(degraded))

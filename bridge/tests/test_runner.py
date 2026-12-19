@@ -536,6 +536,7 @@ class AtomicWriteTests(RunnerTestCase):
 
     def test_a_plain_open_reader_delays_the_writer_but_never_sees_partial_json(self):
         def plain_read(path):
+            time.sleep(0.002)   # a reader that never lets go would starve the writer, not delay it
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
         self.hammer(plain_read, readers=1, writes=100)
