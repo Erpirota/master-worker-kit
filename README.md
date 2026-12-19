@@ -1,5 +1,11 @@
 # Master → Worker kit
 
+[![Tests](https://github.com/Erpirota/master-worker-kit/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Erpirota/master-worker-kit/actions/workflows/tests.yml)
+[![Release](https://img.shields.io/github/v/release/Erpirota/master-worker-kit)](https://github.com/Erpirota/master-worker-kit/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+**An AI that says "done" is making a claim, not giving proof.** While this kit was being built, a Worker reported that it had edited two files. It had not touched them. The Master caught it because it checks the result itself.
+
 Let one coding AI manage another. The **Master** handles requirements, architecture and review. The **Worker** implements, tests and fixes its own errors. Any of the three can play either role:
 
 | Master ↓ / Worker → | Antigravity | Claude Code | Codex |
@@ -8,7 +14,14 @@ Let one coding AI manage another. The **Master** handles requirements, architect
 | **Codex** | ✓ | ✓ | ✓ |
 | **Antigravity** | ✓ | ✓ | ✓ |
 
-The main idea: a Worker's `SUCCESS` is a claim, not proof. The Master re-runs the checks before accepting anything.
+```mermaid
+flowchart LR
+    U([You]) --> M[Master<br/>requirements, design, brief]
+    M -->|worker_plan, worker_execute| W[Worker<br/>code, tests, self-repair]
+    W -->|SUCCESS: a claim| V{Master re-runs<br/>the checks}
+    V -->|fails: rework, same session| W
+    V -->|passes| D([Approved])
+```
 
 ## What's inside
 
@@ -134,6 +147,10 @@ python -m pytest -q
 The tests use fake CLIs, so they need no account and spend no credits.
 
 This is an unofficial project, not affiliated with Anthropic, OpenAI or Google.
+
+## Versions
+
+See the [changelog](CHANGELOG.md).
 
 ## License
 
