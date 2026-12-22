@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import tomllib
-from typing import Dict, List, Mapping, Optional
+from typing import Dict, Iterator, List, Mapping, Optional
 
 USAGE_FIELDS = (
     "input_tokens",
@@ -132,30 +132,29 @@ def _check_env_override(worker_name: str, env_var: str) -> Optional[str]:
 _REAL_SHUTIL_WHICH = shutil.which
 
 
+def _on_path(*names: str) -> Iterator[str]:
+    """Candidate files for names in every absolute PATH folder, in PATH order. Never the current
+    directory, which can be an untrusted project: shutil.which looks there first on Windows."""
+    for entry in (os.environ.get("PATH") or "").split(os.pathsep):
+        directory = os.path.expanduser(entry.strip().strip('"'))
+        if os.path.isabs(directory):
+            for name in names:
+                yield os.path.abspath(os.path.join(directory, name))
+
+
 def _which_exe(exe_name: str) -> Optional[str]:
     """Finds exe_name on PATH, ignoring current working directory and non-.exe shims."""
     if shutil.which is not _REAL_SHUTIL_WHICH:
         found = shutil.which(exe_name)
         return os.path.abspath(found) if _is_exe(found) else None
-    path_env = os.environ.get("PATH") or ""
-    for entry in path_env.split(os.pathsep):
-        directory = entry.strip().strip('"')
-        if not directory:
-            continue
-        candidate = os.path.abspath(os.path.join(os.path.expanduser(directory), exe_name))
-        if _is_exe(candidate):
-            return candidate
-    return None
+    return next((path for path in _on_path(exe_name) if _is_exe(path)), None)
 
 
 def _which_shim(command_name: str) -> Optional[str]:
     """Finds a command or shim on PATH without implicitly searching cwd."""
     if shutil.which is not _REAL_SHUTIL_WHICH:
         return shutil.which(command_name)
-    path_env = os.environ.get("PATH")
-    if path_env is None or not path_env.strip():
-        return None
-    return shutil.which(command_name, path=path_env)
+    return next(filter(os.path.isfile, _on_path(command_name + ".exe", command_name + ".cmd")), None)
 
 
 def _int_or_none(value) -> Optional[int]:

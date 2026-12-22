@@ -8,6 +8,8 @@ You can now ask the bridge to run verification commands after the Worker finishe
 
 Fixed a bug in 1.0.0 where a lone UTF-16 surrogate in the Worker's answer could mark a completed job as crashed.
 
+Security fix: when `claude.exe` or `codex.exe` was not directly on the PATH, as with an npm installation, 1.0.0 looked in the current directory first and could run a program of that name placed in a project. The bridge now searches absolute PATH folders only.
+
 Fixed a bug in 1.0.0 where a runner that was killed at the moment it started the Worker could leave a suspended process behind.
 
 After every execution job, the bridge now checks the project folder itself and reports which files were really created, modified or deleted while the job ran, alongside the Worker's own claim. Git-ignored changes and any branch or commit movement are shown separately, and hidden control characters or line breaks in file names and claims are made visible. The job ledger also records the number of non-ignored files changed by each execution job.

@@ -851,5 +851,42 @@ class MultiWorkerEndToEndTests(unittest.TestCase):
         self.assertIn("DEGRADED", bridgecore.format_health(degraded))
 
 
+
+class CurrentDirectoryTests(unittest.TestCase):
+    @staticmethod
+    def resolve(name):
+        try:
+            return os.path.normcase(workers.get_worker(name).resolve())
+        except BridgeError:
+            return None
+
+    def test_a_program_in_the_current_directory_is_never_chosen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planted, real, home = (os.path.join(tmp, name) for name in ("planted", "real", "home"))
+            os.makedirs(home)
+            packages = {"claude": "@anthropic-ai/claude-code/bin/claude.exe"}
+            for name in ("agy", "claude", "codex"):
+                touch(os.path.join(planted, name + ".exe"))
+                touch(os.path.join(planted, name + ".cmd"))
+            touch(os.path.join(real, "claude.cmd"))
+            wanted = touch(os.path.join(real, "node_modules", *packages["claude"].split("/")))
+            before = os.getcwd()
+            os.chdir(planted)
+            try:
+                for path, expected in ((real, wanted), (os.pathsep.join(["", ".", "sub\\..", real]), wanted),
+                                       (home, None), ("", None)):
+                    env = {"PATH": path, "LOCALAPPDATA": home, "APPDATA": home, "MASTER_WORKER_CLAUDE_PATH": "",
+                           "MASTER_WORKER_CODEX_PATH": "", "MASTER_WORKER_ANTIGRAVITY_PATH": ""}
+                    with self.subTest(path=path), mock.patch.dict(os.environ, env), \
+                            mock.patch("os.path.expanduser", side_effect=home_expander(home)):
+                        # Claude Code sets this variable in its own shells, which would hide the fault.
+                        os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+                        self.assertEqual(self.resolve("claude"), expected and os.path.normcase(expected))
+                        self.assertIsNone(self.resolve("codex"))
+                        self.assertIsNone(self.resolve("antigravity"))
+            finally:
+                os.chdir(before)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
