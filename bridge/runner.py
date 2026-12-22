@@ -139,12 +139,21 @@ def load_request(job_dir: str) -> dict:
     # The session is resolved by the bridge; the runner never invents or looks up an id.
     if request["continue_session"] and not request["conversation_id"]:
         raise RequestError("request.json: continue_session is true but conversation_id is missing")
+    # A worktree job names the user's checkouts: bare check names must not resolve inside them.
+    tree, roots = raw.get("worktree"), []
+    if tree is not None:
+        roots = tree.get("checkouts") if isinstance(tree, dict) else None
+        if not isinstance(roots, list) or not roots or not all(
+                isinstance(root, str) and os.path.isabs(root) and "\0" not in root for root in roots):
+            raise RequestError("request.json: 'worktree' must be an object with 'checkouts', a list of absolute paths")
+    request["checkouts"] = roots
     try:
         request["checks"] = checks.validate_checks(
             raw.get("checks"),
             working_dir=request["working_dir"],
             use_sandbox=request["use_sandbox"],
             kind=request["kind"],
+            excluded=roots,
         )
     except checks.CheckConfigError as error:
         raise RequestError(f"request.json: {error}") from error
@@ -675,6 +684,7 @@ class Runner:
                     on_phase=lambda ph: self.update_status(phase=ph),
                     on_heartbeat=lambda: self.write_heartbeat(False),
                     on_progress=persist_checks,
+                    excluded=request["checkouts"],
                 )
             except Exception as error:
                 log.warning("checks execution error: %s", error)

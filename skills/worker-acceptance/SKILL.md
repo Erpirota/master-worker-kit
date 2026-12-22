@@ -17,6 +17,17 @@ A WORKER RESULT is a claim. Acceptance is based on evidence the Master collects 
 5. **Architecture drift**: if the Master fixed boundaries, interfaces or dependencies, confirm they held (`architecture-review`, post-implementation part).
 6. **Fill the criteria matrix** and decide.
 
+## Work done in a worktree
+
+- Inspect it with `git -C "<worktree>" status` and `git -C "<worktree>" diff <base>`; the result gives both. `diff` does not show untracked files. Also run `git status` in the main checkout: writes outside the worktree are not reported.
+- A failing check can come from a dependency or `.env` that is not in the worktree. A passing one can have tested the main checkout if the package is installed in editable mode.
+- After APPROVE, commit in the worktree, then merge one branch at a time into the main checkout and run the full suite again on the merged result before the next merge.
+- Remove the worktree only when the user agrees or it was yours to throw away, with these commands from the main checkout and never with `--force`:
+  1. `worker_jobs(state="RUNNING", working_dir="<Directory of its jobs>")` lists nothing;
+  2. `git -C "<worktree>" status --porcelain --ignored` shows nothing worth keeping: step 3 deletes ignored files (`!!`) such as `.env` without a warning;
+  3. `git worktree remove "<worktree>"`;
+  4. `git branch -d worker/<name>`.
+
 ## Verdict
 
 | Verdict | When | Next action |

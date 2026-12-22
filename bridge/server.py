@@ -56,7 +56,8 @@ def worker_execute(
     parent_job_id: str = "",
     checks: Optional[List[str]] = None,
     model: str = "",
-    effort: str = ""
+    effort: str = "",
+    worktree: str = ""
 ) -> str:
     """Starts a development, coding, or testing task on the chosen Worker CLI and returns AT ONCE.
 
@@ -66,7 +67,8 @@ def worker_execute(
     and of the Master session.
 
     Only one job at a time can be active on a working directory (or on a parent / child of it) across
-    all Workers: a second call is refused with the id of the job that owns the directory.
+    all Workers: a second call is refused with the id of the job that owns the directory. To run several
+    jobs on one Git repository at once, give each its own worktree name.
 
     Session Management:
         - Sessions are tracked per Worker and per working directory: sessions of different Workers never mix.
@@ -96,6 +98,12 @@ def worker_execute(
             effort only when the user asked for them or their instructions name them: they change the cost.
             A resumed session does not inherit them from the earlier job: repeat them for a rework.
         effort: Optional reasoning effort, one lowercase word (e.g. low, medium, high). Empty: the CLI decides.
+        worktree: Optional name (lowercase letters, digits, hyphens; at most 40). The job then runs in the Git
+            worktree <main worktree>.worktrees\\<name> on branch worker/<name>, created from the HEAD of
+            working_dir if missing and reused if it exists. working_dir stays the project path. Creating it
+            needs a checkout without uncommitted changes to tracked files; untracked and ignored files are not
+            copied. Sessions belong to the worktree: pass the same name to continue or rework. The bridge
+            never commits, merges or removes a worktree.
 
     Returns:
         The job_id of the started job, or an [ERROR] line if the job could not be started.
@@ -105,7 +113,8 @@ def worker_execute(
         return bridgecore.format_started(bridge.execute(
             worker, task, working_dir, continue_session, conversation_id, use_sandbox, timeout_seconds,
             prompt_transport, purpose=purpose, milestone=milestone, round_number=round, task_class=task_class,
-            parent_job_id=parent_job_id, checks=checks, model=model, effort=effort))
+            parent_job_id=parent_job_id, checks=checks, model=model, effort=effort,
+            worktree=worktree))
     except BridgeError as error:
         return _error(error)
 
@@ -198,7 +207,8 @@ async def worker_plan(
     conversation_id: str = "",
     timeout_seconds: int = 300,
     model: str = "",
-    effort: str = ""
+    effort: str = "",
+    worktree: str = ""
 ) -> str:
     """Asks the chosen Worker to analyze a codebase and formulate a detailed execution plan without modifying files.
 
@@ -228,12 +238,14 @@ async def worker_plan(
         model: Optional model name, as in worker_execute. The worker_execute that continues this session
             does not inherit model or effort: repeat them there.
         effort: Optional reasoning effort, as in worker_execute.
+        worktree: Optional Git worktree name, as for worker_execute. Pass the same name to worker_execute to
+            continue this plan.
 
     Returns:
         Structured plan from the Worker with conversation_id and filesystem integrity verification.
     """
     call = functools.partial(bridge.plan, worker, task, working_dir, continue_session, conversation_id, timeout_seconds,
-                             model=model, effort=effort)
+                             model=model, effort=effort, worktree=worktree)
     try:
         _check_project_dir(working_dir)
         # In a worker thread that outlives a cancelled request: once the turn has started, the

@@ -32,6 +32,7 @@ Worker CLI (`agy.exe` | `claude.exe` | `codex.exe`)
 ### Key Guarantees
 
 - **One Active Job per Directory**: Overlapping working directories (same path, parent, or child) share one lock across all Workers.
+- **Opt-in Git Worktree per Job**: `worktree="<name>"` runs a job in `<main worktree>.worktrees\<name>` on branch `worker/<name>` (see below). Without it nothing changes.
 - **Per-Worker Session Isolation**: Sessions live in `%LOCALAPPDATA%\master-worker-bridge\sessions.json` with shape `{worker: {normalized_dir: conversation_id}}`. Sessions of different Workers on the same directory never mix.
 - **Read-Only Planning with Persistent Snapshot Guard**: `worker_plan` passes CLI read-only flags where available and takes a `DirectorySnapshot` before launching the Worker, automatically reverting any created, modified, or deleted files (including on restart if the bridge dies mid-turn). Caches and dependencies are never copied. Build directories (`build`, `dist`, `out`, `bin`, `obj`, `target`, `venv`, `env`, `coverage`) are skipped only when git ignores them or they contain `CACHEDIR.TAG` or `pyvenv.cfg`. Other git-ignored files, such as `.env`, stay protected. A copy above `MASTER_WORKER_SNAPSHOT_MAX_MB` (default 1024) is refused before it starts. Symbolic links and junctions are never followed. Created and modified files are moved to `reverted\` in the job directory, not destroyed, because the user may have changed them during the turn.
 - **Observed Change Evidence for Execute Jobs**: Around every `worker_execute` turn, `runner.py` walks `working_dir` via `evidence.scan` (extended-length `os.scandir` + `os.lstat` recording `(size, mtime_ns)`, 30 s limit per scan, never following symlinks or junctions, skipping `IGNORED_DIRS` and any in-tree job store, and leaving paths under unreadable folders or one-sided directory links out of the diff). Scan time counts towards neither `timeout_seconds` nor `turn_duration_s`. Git runs inside a dedicated Job Object using temporary files (never pipes, 10 s shared deadline per side, hooks and `fsmonitor` disabled, `GIT_*` stripped) to add read-only facts (`check-ignore -z --stdin`, repository identity, `HEAD`/branch before and after, `commits_ahead`). Before the second scan starts, `runner.py` writes a `worker_alive: false` heartbeat and a provisional `result.json` (`changes.reason = "interrupted"`) so crash recovery preserves the Worker's answer if the runner dies mid-scan. `worker_poll` prints the observed changes alongside the Worker's quoted `Files changed:` claim without issuing an automatic verdict. Accepted limits: a file rewritten with identical content is listed as modified; a change that keeps both size and `mtime_ns` is missed; concurrent edits by the user or other tools during the job cannot be distinguished from the Worker's.
@@ -48,8 +49,8 @@ Worker CLI (`agy.exe` | `claude.exe` | `codex.exe`)
 
 | Tool | Purpose | Notes |
 |---|---|---|
-| `worker_plan` | Synchronous read-only architectural analysis and planning. | Required: `worker` (`"antigravity"` \| `"claude"` \| `"codex"`), `task` and an absolute `working_dir`. Protected by `DirectorySnapshot` rollback. Stores `conversation_id` for `continue_session=True`. Optional `model` and `effort` (see below). |
-| `worker_execute` | Asynchronous task execution (code, tests, build, up to 3 self-repair attempts). | Required: `worker`, `task` and an absolute `working_dir`. Returns `job_id` immediately. Supports `continue_session`, `conversation_id`, `use_sandbox` (`codex` only, refused for the others), `timeout_seconds` (default 900), `prompt_transport` (`"auto"` \| `"argv"` \| `"file"`), optional `checks`, `model` and `effort` (see below), and telemetry metadata. |
+| `worker_plan` | Synchronous read-only architectural analysis and planning. | Required: `worker` (`"antigravity"` \| `"claude"` \| `"codex"`), `task` and an absolute `working_dir`. Protected by `DirectorySnapshot` rollback. Stores `conversation_id` for `continue_session=True`. Optional `model`, `effort` and `worktree` (see below). |
+| `worker_execute` | Asynchronous task execution (code, tests, build, up to 3 self-repair attempts). | Required: `worker`, `task` and an absolute `working_dir`. Returns `job_id` immediately. Supports `continue_session`, `conversation_id`, `use_sandbox` (`codex` only, refused for the others), `timeout_seconds` (default 900), `prompt_transport` (`"auto"` \| `"argv"` \| `"file"`), optional `checks`, `model`, `effort` and `worktree` (see below), and telemetry metadata. |
 | `worker_poll` | Returns state, heartbeat progress, and terminal `WORKER RESULT`. | `wait_seconds` supports long-polling (0 to 300s). Repeat until `State` is no longer `RUNNING`. |
 | `worker_cancel` | Requests cancellation of a `RUNNING` job. | Runner terminates the entire Worker Job Object tree and state becomes `CANCELLED`. If the Worker has already ended and the runner is finalizing, the job keeps its own final state. |
 | `worker_jobs` | Lists persistent jobs, newest first. | Optional filters: `state`, `working_dir`, `limit` (default 10, max 200). |
@@ -83,7 +84,7 @@ They run with your full rights in `working_dir` after the change scan. Only use 
 
 Windows splits each command into arguments. Line breaks and unquoted shell operators at word starts are rejected. Quote literal operators.
 Pass the program or batch file directly. Calling cmd.exe is refused.
-Bare names resolve on absolute PATH entries outside the project, excluding project junctions and aliases. Give an explicit path for local tools.
+Bare names resolve on absolute PATH entries outside the project, excluding project junctions and aliases. For a job in a Git worktree, the main worktree and the checkout that contains `working_dir` count as the project too. Give an explicit path for local tools.
 Run .exe and .com directly and name the interpreter for .py and .ps1 files.
 The bridge runs .cmd and .bat through the system cmd.exe with AutoRun disabled.
 Use a drive-letter working directory. For scripts found by bare name the bridge sets
@@ -103,6 +104,22 @@ Without checks, `result.json` has `"checks": null`. Otherwise the block contains
 `not_run` with its log path and a start note. Cancelled checks leave `complete` false.
 Check Output appears before Worker Response. Treat everything after Worker Response as Worker content.
 The ledger stores `checks_passed` and `checks_total` (null when none started or any was cancelled). `--stats` reports the share of checked jobs where all passed.
+
+### Git worktrees
+
+`worker_execute`, `worker_plan` and `--worktree NAME` accept a name matching `[a-z0-9][a-z0-9-]{0,39}`; Windows device names are refused. All Git logic is in `worktree.py`.
+
+- **Creation**: `git branch worker/<name> <HEAD of the checkout that contains working_dir>`, then `git worktree add`. If `working_dir` is a tracked subdirectory, the job runs in the same subdirectory of the worktree. An existing worktree is reused as it is; the answer says how many commits it is behind.
+- **Never done by the bridge**: commit, merge, reset, removal of a worktree, change of a user's branch. The only deletion is the branch this very call created, still at its base, when `git worktree add` failed. The folder `<main worktree>.worktrees` is then removed too, if this call made it and it is empty.
+- **Refused before anything is created**: missing `working_dir`, no Git repository, no commits, no `git.exe`, tracked files changed or staged (new worktrees only), submodules, `working_dir` not in `HEAD` or outside the sparse checkout (found before the creation with Git 2.41 or later), a folder at that path that is not the registered worktree, a branch without its worktree, a worktree that is locked, incomplete, missing or on another branch, a folder that Git, asked from inside it, does not report as that very worktree of this repository, `continue_session=True` for a new worktree, and a location that overlaps the checkout, the job store or an active job. Each message says what to do.
+- **Interrupted creation**: Git keeps such a worktree locked as `initializing`. It is refused for reuse, with the commands that clear it.
+- **After the creation** the bridge checks that no overlapping job or plan started meanwhile and that no tracked file is missing. An error from there on says that the worktree and its branch are kept, and how to clear them. When a reused worktree lacks tracked files, the answer gives their number and the job starts, because a Worker may have deleted them on purpose.
+- **Git calls** use the runner of `evidence.py`: no hooks, no `fsmonitor`, `GIT_*` stripped, 10 s for the checks and 300 s for `git worktree add`. The clean and smudge filters configured for the repository can run.
+- **Locks**: one lock per repository covers only the check and the creation. The usual directory lock then protects the job, so a second job on the same worktree is refused with the id of the first.
+- **Sessions** are keyed by the job's directory in the worktree. Creating a worktree drops the sessions stored at or below its path, so a reused name never resumes an old conversation.
+- **`request.json`** gets a `worktree` object: `name`, `path`, `branch`, `base`, `created`, `source_dir`, and for the report `missing` (untracked and ignored files that were not copied: `count` and up to 10 `names`), `behind`, `source_branch` and `lost` (number of missing tracked files). `checkouts` lists the main worktree and the checkout that contains `working_dir`, for the lookup of checks; the runner refuses a `worktree` object without it. For a reused worktree `base` is the merge base with the checkout. The ledger records the name and hash of the project, not of the worktree, and `worktree` true or false.
+- **Checks** run in the job's directory in the worktree. A package installed in editable mode can still import the code of the main checkout.
+- **Limits**: a worktree separates changes, it does not confine the Worker. Writes outside it are not reported. `.git`, ports, databases and caches are shared. For removal see the [main README](../README.md#parallel-jobs-with-git-worktrees).
 
 ## Job Store & Lifecycle
 
@@ -152,6 +169,7 @@ The MCP server holds no in-memory job state. On startup and on every `worker_pol
 - `workers.py` — `AntigravityWorker`, `ClaudeWorker`, `CodexWorker` adapters and environment sanitizer.
 - `checks.py` — Validates commands, runs checks and captures output.
 - `runner.py` — Independent per-job runner process.
+- `worktree.py` — Location, checks and creation of the Git worktrees of jobs.
 - `evidence.py` — Observed filesystem (`os.scandir` + `os.lstat`) and read-only Git change evidence for `execute` jobs.
 - `bootstrap.py` — Short-lived intermediate launcher isolating runner parent PIDs.
 - `jobstore.py` — Atomic JSON persistence, directory locks, conservative crash recovery, and cleanup.

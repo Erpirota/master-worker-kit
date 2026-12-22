@@ -18,6 +18,7 @@ Default Worker: antigravity   <!-- antigravity | claude | codex -->
 
 - Delegate complete tasks (code, tests, verification), never a sequence of micro-steps. Do directly whatever costs less than a brief.
 - Sessions are explicit: the one of this directory and Worker, or a given `conversation_id`.
+- One job per directory. For parallel jobs on one Git repository pass a different `worktree` name to each; you commit, merge and remove worktrees, the bridge never does.
 - Skills: `master-delegation` before delegating, `worker-acceptance` on every result.
 
 ## Worker contract

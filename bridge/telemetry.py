@@ -78,6 +78,7 @@ LEDGER_KEYS = (
     "model",
     "effort",
     "models_reported",
+    "worktree",
 )
 
 _PARENT_JOB_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
@@ -232,6 +233,13 @@ def ledger_entry(request: Any, status: Any, result: Any) -> dict:
         hashlib.sha256(wd_key.encode("utf-8")).hexdigest()[:16] if wd_key else None
     )
 
+    # A worktree job belongs to its project: same name and hash as a job in the project directory.
+    tree = req.get("worktree") if isinstance(req.get("worktree"), dict) else None
+    if tree and isinstance(tree.get("source_dir"), str) and tree["source_dir"]:
+        working_dir_name = os.path.basename(os.path.normpath(tree["source_dir"]))
+        source_key = os.path.normcase(os.path.realpath(tree["source_dir"])).rstrip("\\/")
+        working_dir_hash = hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:16]
+
     meta = req.get("metadata") if isinstance(req.get("metadata"), dict) else {}
 
     telem = res.get("telemetry") if isinstance(res.get("telemetry"), dict) else None
@@ -345,6 +353,7 @@ def ledger_entry(request: Any, status: Any, result: Any) -> dict:
         "checks_passed": checks_passed,
         "checks_total": checks_total,
         **_model_fields(req, res),
+        "worktree": tree is not None,
     }
     return entry
 

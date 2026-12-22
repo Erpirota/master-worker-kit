@@ -16,6 +16,8 @@ After every execution job, the bridge now checks the project folder itself and r
 
 You can now choose the model and the reasoning effort of a job or a plan (`model` and `effort`, or `--model` and `--effort` from a terminal). The report shows what was requested next to the models the CLI says it used, which only Claude reports, and Claude's warning when it does not know the effort. Without them the CLI decides, as before.
 
+Jobs can now run in their own Git worktree: pass `worktree="name"` to `worker_plan` and `worker_execute`, or `--worktree name` on the CLI. Several jobs can then work on one repository at the same time, each on its own branch and outside your checkout. The bridge never commits, merges or removes a worktree.
+
 There is now an installer: `python install.py`. It sets up the skills, the instructions and the bridge for every client it finds, shows its plan first, asks before replacing anything of yours and keeps a backup.
 
 The bridge now works from a Python virtual environment. Before, its jobs could not start there.

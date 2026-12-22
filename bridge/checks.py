@@ -201,21 +201,23 @@ def _project_path(entry: str, working_dir: str) -> bool:
     return False
 
 
-def resolve_bare_program(program: str, working_dir: str) -> str:
-    """Resolves a bare program name on PATH only, skipping empty, relative, and project entries."""
-    wd_real = _real_dir(working_dir)
+def resolve_bare_program(program: str, working_dir: str, excluded: Sequence[str] = ()) -> str:
+    """Resolves a bare program name on PATH only, skipping empty, relative, and project entries.
+    excluded: more directories that count as the project (the user's checkouts of a worktree job)."""
+    roots = [working_dir, *excluded]
+    real_roots = [_real_dir(root) for root in roots]
     path_env = os.environ.get("PATH") or ""
     for raw_entry in path_env.split(os.pathsep):
         entry = raw_entry.strip().strip('"')
         if not entry:
             continue
-        if not os.path.isabs(entry) or _project_path(entry, working_dir):
+        if not os.path.isabs(entry) or any(_project_path(entry, root) for root in roots):
             continue
         try:
             entry_real = _real_dir(entry)
         except OSError:
             continue
-        if _is_inside_or_equal(entry_real, wd_real):
+        if any(_is_inside_or_equal(entry_real, root) for root in real_roots):
             continue
         for candidate in _candidate_files(os.path.join(entry_real, program)):
             if os.path.isfile(candidate):
@@ -240,7 +242,7 @@ def _build_argv(resolved_program: str, args: Sequence[str], working_dir: str) ->
 
 
 def validate_checks(checks: Any, *, working_dir: str, use_sandbox: bool = False,
-                    kind: str = "execute") -> List[str]:
+                    kind: str = "execute", excluded: Sequence[str] = ()) -> List[str]:
     """Validates checks before job creation (and on request.json load in runner.py).
     Returns [] when checks is None or empty."""
     if checks is None:
@@ -264,7 +266,7 @@ def validate_checks(checks: Any, *, working_dir: str, use_sandbox: bool = False,
         tokens = split_command(raw)
         prog, args = tokens[0], tokens[1:]
         if not _has_path_separator(prog):
-            resolved = resolve_bare_program(prog, wd_abs)
+            resolved = resolve_bare_program(prog, wd_abs, excluded)
             _build_argv(resolved, args, working_dir)
         else:
             drive, _ = os.path.splitdrive(prog)
@@ -279,13 +281,13 @@ def validate_checks(checks: Any, *, working_dir: str, use_sandbox: bool = False,
     return validated
 
 
-def resolve_for_execution(command: str, working_dir: str) -> List[str]:
+def resolve_for_execution(command: str, working_dir: str, excluded: Sequence[str] = ()) -> List[str]:
     """Resolves a validated check command to its concrete CreateProcessW argv right before running."""
     tokens = split_command(command)
     prog, args = tokens[0], tokens[1:]
     wd_abs = os.path.abspath(working_dir)
     if not _has_path_separator(prog):
-        resolved = resolve_bare_program(prog, wd_abs)
+        resolved = resolve_bare_program(prog, wd_abs, excluded)
         return _build_argv(resolved, args, working_dir)
 
     drive, _ = os.path.splitdrive(prog)
@@ -371,6 +373,7 @@ def run_checks(
     on_phase: Callable[[str], None],
     on_heartbeat: Callable[[], None],
     on_progress: Callable[[dict], None],
+    excluded: Sequence[str] = (),
 ) -> dict:
     """Executes checks one by one in dedicated Job Objects within CHECKS_BUDGET_S.
     Updates phase, emits heartbeats, and saves progress before launch and after each check."""
@@ -419,7 +422,7 @@ def run_checks(
             break
 
         try:
-            argv = resolve_for_execution(raw_cmd, working_dir)
+            argv = resolve_for_execution(raw_cmd, working_dir, excluded)
         except Exception as error:
             item["outcome"] = "not_started"
             item["detail"] = encodable(str(error))

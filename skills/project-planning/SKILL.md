@@ -22,7 +22,7 @@ Template: `references/plan-template.md`.
 ## Running the plan
 
 - One milestone in flight at a time unless two are independent in files and in verification.
-- The bridge runs one job per directory, parents and children included. Parallel milestones need separate `git worktree` checkouts, or sibling directories that do not contain each other. Each can use a different Worker. Merge and run the full regression gate afterwards, one at a time.
+- The bridge runs one job per directory, parents and children included. Parallel milestones on one Git repository each need their own `worktree` name (see `master-delegation`); otherwise use sibling directories that do not contain each other. Each can use a different Worker. Start them from the same committed baseline. Commit and merge them one at a time, with the full regression gate on the merged result after each merge.
 - Do not start milestone N+1 on a milestone N that is not APPROVED.
 - Carry forward between milestones only: decisions, the current baseline (test count, build state), and open issues. Not the transcripts.
 - Replan when an acceptance reveals a wrong assumption; update the remaining milestones instead of patching around it.

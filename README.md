@@ -127,7 +127,7 @@ Ask in plain language, for example:
 
 After every `worker_execute` job, `worker_poll` reports which files in the working directory were really created, modified or deleted while the job ran (together with Git-ignored changes and any branch or `HEAD` movement), next to the Worker's own `Files changed:` claim. Nothing outside the working directory is checked, and dependency folders, caches, `.git` and linked folders are skipped; if a scan takes more than 30 seconds, no file list is given. Accepted limits: a file rewritten with identical content is listed as modified, a change that keeps the same size and modification timestamp is missed, and edits made by the user during the job cannot be told apart from the Worker's.
 
-To run two jobs at once, give each its own `git worktree`: the bridge allows one job per directory, subdirectories included.
+The bridge allows one job per directory, subdirectories included. To run several jobs on one repository at once, give each its own [Git worktree](#parallel-jobs-with-git-worktrees).
 
 `worker_status` also compares the Workers on your own past jobs: claimed success, rework rounds, average time and tokens. From a terminal: `python bridge/bridge.py --stats`.
 
@@ -136,6 +136,28 @@ After a successful turn the bridge runs up to ten commands and reports their exi
 Check failures leave the Worker status unchanged.
 
 To choose the model or the reasoning effort, ask for it ("use Codex with high effort"). The Master passes `model` and `effort` to `worker_plan` and `worker_execute`; from a terminal use `--model` and `--effort`. Without them the CLI decides. The report shows what was requested and, for Claude only, the models the CLI reported.
+
+### Parallel jobs with Git worktrees
+
+Pass `worktree="export"` to `worker_plan` and `worker_execute`, or `--worktree export` on the CLI. The job then runs in its own folder, `<project>.worktrees\export`, on the branch `worker/export`. `working_dir` stays the project path. The first call creates the worktree from the last commit of the checkout; later calls with the same name reuse it, and `continue_session=True` finds its session. Without the parameter nothing changes.
+
+- Commit or stash first: a worktree is not created while tracked files have uncommitted changes. Repositories with submodules are refused.
+- Untracked and ignored files, such as `node_modules`, a virtual environment or `.env`, are not in the worktree. The answer lists them.
+- The bridge never commits, merges or removes anything. Review and commit in the worktree, merge one branch at a time, and run the full tests again on the merged result.
+- A worktree separates changes. **It does not confine the Worker**, which can still write anywhere in your account, the main checkout included.
+- The worktrees share `.git` (branches, stash, configuration), and also ports, databases and caches of your computer.
+- Creating a worktree runs the clean and smudge filters configured in Git, such as Git LFS. Hooks do not run.
+
+To remove a worktree, run these from the project folder. The first must list no job:
+
+```powershell
+python <kit>\bridge\bridge.py --jobs --state RUNNING --dir "<worktree>"
+git -C "<worktree>" status --porcelain --ignored
+git worktree remove "<worktree>"
+git branch -d worker/<name>
+```
+
+If the jobs ran in a subdirectory, pass that subdirectory of the worktree to `--dir`. Do not add `--force`: without it Git refuses to remove uncommitted work, and `-d` refuses to delete a branch that is not merged. **Ignored files are deleted without a warning**, `.env` included. They are the lines starting with `!!` in the output of the second command: copy what you need first.
 
 ### Large projects
 

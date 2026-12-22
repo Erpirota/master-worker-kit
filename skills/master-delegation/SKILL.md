@@ -48,6 +48,16 @@ List acceptance commands in the brief and pass them as `checks` to `worker_execu
 
 Before sending, note the baseline (current test result, `git status` if a repo) so acceptance can compare.
 
+## Worktrees
+
+Pass `worktree="<short-name>"` to `worker_plan` and `worker_execute` when several jobs must run on one Git repository at once, or when the work may be thrown away. For a single job on a clean checkout leave it out.
+
+- `working_dir` stays the project path. Use the same name for plan, execute and rework: the session belongs to the worktree.
+- Commit or stash first: tracked files with uncommitted changes block the creation. Create the worktrees before starting a job on the main checkout, which would change it.
+- Dependencies, virtual environments and `.env` are not in the worktree. Read the "Not in the worktree" line and put a SETUP line in the brief that says how to get what the task needs.
+- `.git`, ports, databases and caches stay shared: give parallel jobs different ports and databases.
+- A worktree separates changes, it does not confine the Worker. For that use `codex` with `use_sandbox=True`.
+
 ## Sessions
 
 - Always pass `working_dir` as an absolute path. While a plan runs, nobody should edit that directory: every change in it is reverted.

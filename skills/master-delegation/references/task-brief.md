@@ -13,6 +13,9 @@ CONTEXT
 - Relevant paths: <files/dirs to read or change>
 - Decisions already taken by Master: <architecture, libraries, interfaces, naming>
 
+SETUP (only with worktree)
+- <how to get what the worktree lacks: install command, test configuration, own port or database>
+
 SCOPE
 - In: <what to implement, including tests>
 - Out: <what must not be changed or added>

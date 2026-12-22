@@ -44,6 +44,7 @@ import runner
 import telemetry
 import winjob
 import workers
+import worktree as worktree_mod
 from jobstore import (CORRUPT, RUNNING, SUCCEEDED, TERMINAL_STATES, JobStoreError, now_iso, parse_iso,
                       read_json, working_dir_key, write_json_atomic)
 from workers import BridgeError
@@ -137,6 +138,21 @@ WORKER_PLAN_PROMPT = (
     "Task:\n"
 )
 
+# Goes between the role prompt and the task when the job runs in a Git worktree.
+WORKTREE_NOTE = (
+    "[GIT WORKTREE]\n"
+    "This turn runs in the Git worktree \"{path}\", on branch {branch}. The main checkout is \"{top}\".\n"
+    "- A path from an earlier turn that points to the main checkout means the same relative path in this worktree.\n"
+    "- Dependencies and other untracked or ignored files (virtual environments, node_modules, .env) were not "
+    "copied here. If one is needed, create it in this worktree or report it as missing.\n"
+    "- Work only in this worktree and change nothing in the main checkout.\n"
+    "- Do not commit, switch branch, stash, push or run git worktree: the Master does that.\n\n"
+)
+
+
+def worktree_note(place: Optional[worktree_mod.Place]) -> str:
+    return WORKTREE_NOTE.format(path=place.path, branch=place.branch, top=place.top) if place else ""
+
 
 def normalize_path(path: str) -> str:
     """Key of a directory in the session map."""
@@ -166,11 +182,11 @@ def check_wait_seconds(value) -> float:
 
 
 @contextlib.contextmanager
-def _store_errors() -> Iterator[None]:
+def _store_errors(more: str = "") -> Iterator[None]:
     try:
         yield
     except JobStoreError as error:
-        raise BridgeError(str(error)) from error
+        raise BridgeError(str(error) + more) from error
 
 
 # ---- snapshot guard ---------------------------------------------------------------------
@@ -465,11 +481,16 @@ class Bridge:
 
     # ---- sessions ----------------------------------------------------------------------
 
+    def _sessions_lock(self):
+        return self._file_lock(".sessions", 10.0, "the session map is locked by another process")
+
     @contextlib.contextmanager
-    def _sessions_lock(self) -> Iterator[None]:
-        handle = open(os.path.join(self.store.locks_root, ".sessions"), "a+b")
+    def _file_lock(self, name: str, timeout_s: float, busy: str) -> Iterator[None]:
+        """Mutex across threads and processes: a byte-range lock on locks\\<name>. Windows
+        releases it by itself if the holder dies."""
+        handle = open(os.path.join(self.store.locks_root, name), "a+b")
         try:
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + timeout_s
             while True:
                 try:
                     handle.seek(0)
@@ -477,7 +498,7 @@ class Bridge:
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
-                        raise BridgeError("the session map is locked by another process") from None
+                        raise BridgeError(busy) from None
                     time.sleep(0.01)
             try:
                 yield
@@ -640,7 +661,7 @@ class Bridge:
 
     # ---- validation --------------------------------------------------------------------
 
-    def _resolve_cwd(self, working_dir: str, for_plan: bool = False) -> str:
+    def _resolve_cwd(self, working_dir: str, for_plan: bool = False, must_exist: bool = False) -> str:
         if not isinstance(working_dir, str) or "\0" in working_dir:
             raise BridgeError("working_dir must be a path")
         cwd = os.path.abspath(os.path.expanduser(working_dir.strip())) if working_dir.strip() else os.getcwd()
@@ -651,6 +672,8 @@ class Bridge:
             raise BridgeError(f"working_dir is inside the bridge job store: '{cwd}'")
         if for_plan and store_key.startswith(key + os.sep):
             raise BridgeError(f"working_dir contains the bridge job store and cannot be snapshotted: '{cwd}'")
+        if must_exist and not os.path.isdir(cwd):
+            raise BridgeError(f"working_dir does not exist: '{cwd}'. With worktree, pass the existing project directory.")
         try:
             os.makedirs(cwd, exist_ok=True)
         except OSError as error:
@@ -708,19 +731,81 @@ class Bridge:
                 raise BridgeError(f"recursive delegation refused: this bridge was started by the Worker of running "
                                   f"job {active_job}. A Worker must perform the task itself and never delegate.")
 
+    # ---- worktrees ---------------------------------------------------------------------
+
+    def _locate_worktree(self, worktree: str, working_dir: str) -> Optional[worktree_mod.Place]:
+        """Place of the requested worktree, None when the job does not use one. Creates nothing."""
+        if worktree == "":
+            return None
+        worktree_mod.check_name(worktree)
+        return worktree_mod.locate(self._resolve_cwd(working_dir, must_exist=True), worktree, self.store.root)
+
+    def _open_worktree(self, place: Optional[worktree_mod.Place], continue_session: bool) -> Optional[dict]:
+        """Creates or reuses the worktree, one call at a time per repository. The lock ends here:
+        from then on the directory lock of the job protects the worktree."""
+        if place is None:
+            return None
+
+        self._refuse_unsettled_plan(place.cwd)     # a late rollback can write at this path
+
+        def before_create() -> None:
+            with _store_errors():
+                owner = self.store.lock_owner(place.path)
+            if owner:
+                raise BridgeError(f"the worktree '{place.path}' cannot be created: job {owner} is still active on "
+                                  f"an overlapping directory. Poll or cancel that job first.")
+            self._forget_sessions(place.path)
+
+        def after_create() -> None:
+            # A plan on a parent directory that started meanwhile rolls the new files back.
+            with _store_errors():
+                owner = self.store.lock_owner(place.path)
+            if owner:
+                raise BridgeError(f"job {owner} started on an overlapping directory while the worktree "
+                                  f"'{place.path}' was being created. Poll or cancel that job first.")
+            self._refuse_unsettled_plan(place.path)
+
+        lock_name = ".worktree-" + hashlib.sha256(working_dir_key(place.common_dir).encode("utf-8")).hexdigest()[:32]
+        with self._file_lock(lock_name, worktree_mod.LOCK_TIMEOUT_S,
+                             f"another call is still creating a worktree of '{place.top}'. Try again later."):
+            return worktree_mod.open_worktree(place, bool(continue_session), before_create, after_create)
+
+    def _forget_sessions(self, path: str) -> None:
+        """Drops the sessions at or below path: they belong to an earlier worktree with the same
+        name. Finished jobs are applied first, or a later sync would bring their session back."""
+        self.sync_sessions()
+        key = normalize_path(path)
+        with self._sessions_lock():
+            sessions = self.load_sessions()
+            kept = {name: {directory: cid for directory, cid in mapping.items()
+                           if directory != key and not directory.startswith(key + os.sep)}
+                    for name, mapping in sessions.items()}
+            if kept != sessions:
+                write_json_atomic(self.sessions_file, kept)
+
+    @staticmethod
+    def _worktree_kept(tree: Optional[dict]) -> str:
+        """Addition to the error of a call that failed after it had created its worktree."""
+        if not tree or not tree["created"]:
+            return ""
+        return worktree_mod.kept_text(tree)
+
     # ---- job creation ------------------------------------------------------------------
 
     def _create_job(self, kind: str, worker_name: str, worker_exe: str, cwd: str, prompt: str,
                     resume_id: Optional[str], timeout_seconds, use_sandbox: bool,
                     prompt_transport: str, metadata: Optional[dict] = None,
                     checks_list: Optional[List[str]] = None,
-                    model: Optional[str] = None, effort: Optional[str] = None) -> dict:
+                    model: Optional[str] = None, effort: Optional[str] = None,
+                    tree: Optional[dict] = None) -> dict:
         extra = {"kind": kind, "worker_pre_args": list(self.worker_pre_args)}
         extra.update(model=model, effort=effort)
         if metadata is not None:
             extra["metadata"] = metadata
         if checks_list:
             extra["checks"] = list(checks_list)
+        if tree is not None:
+            extra["worktree"] = tree
         if self.heartbeat_interval_s is not None:
             extra["heartbeat_interval_s"] = self.heartbeat_interval_s
         try:
@@ -731,9 +816,10 @@ class Bridge:
         except jobstore.DirectoryBusy as busy:
             raise BridgeError(
                 f"working directory '{cwd}' is busy: job {busy.owner_job_id} is still active on "
-                f"'{busy.owner_working_dir}'. Poll or cancel that job first.") from busy
+                f"'{busy.owner_working_dir}'. Poll or cancel that job first."
+                + self._worktree_kept(tree)) from busy
         except JobStoreError as error:
-            raise BridgeError(str(error)) from error
+            raise BridgeError(str(error) + self._worktree_kept(tree)) from error
 
     def _abandon(self, job_id: str) -> None:
         """A job whose runner was never started: let recovery say so now instead of after the
@@ -745,23 +831,25 @@ class Bridge:
         except JobStoreError:
             pass
 
-    def _start_runner(self, job_id: str, job_dir: str) -> dict:
+    def _start_runner(self, job_id: str, job_dir: str, tree: Optional[dict] = None) -> dict:
         """Bootstrapper -> runner, verified by pid + creation time. On failure the job is settled
         at once (CRASHED / runner_not_started, with the reason from bootstrap.json)."""
         try:
             return runner.start_runner(job_dir)
         except Exception as error:
             self._abandon(job_id)
-            raise BridgeError(f"job {job_id} was created but its runner could not be started: {error}") from error
+            raise BridgeError(f"job {job_id} was created but its runner could not be started: {error}"
+                              + self._worktree_kept(tree)) from error
 
     def execute(self, worker: str, task: str, working_dir: str = "", continue_session: bool = False,
                 conversation_id: str = "", use_sandbox: bool = False, timeout_seconds=900,
                 prompt_transport: str = "auto", purpose: str = "", milestone: str = "",
                 round_number: Optional[int] = None, task_class: str = "", parent_job_id: str = "",
                 checks: Optional[List[str]] = None,
-                model: str = "", effort: str = "") -> dict:
+                model: str = "", effort: str = "", worktree: str = "") -> dict:
         """Creates the job, starts its runner and returns without waiting for the Worker.
-        A resumed session does not inherit model or effort from the earlier job."""
+        A resumed session does not inherit model or effort from the earlier job. With worktree
+        the job runs in that Git worktree of the project (worktree.py)."""
         self.ensure_started()
         adapter = workers.get_worker(worker)
         if not isinstance(use_sandbox, bool):
@@ -783,27 +871,31 @@ class Bridge:
         except ValueError as error:
             raise BridgeError(str(error)) from error
         self._refuse_recursive_delegation()
-        cwd = self._resolve_cwd(working_dir)
+        place = self._locate_worktree(worktree, working_dir)
+        cwd = place.cwd if place else self._resolve_cwd(working_dir)
         try:
             validated_checks = checks_mod.validate_checks(
-                checks, working_dir=cwd, use_sandbox=use_sandbox, kind="execute"
+                checks, working_dir=cwd, use_sandbox=use_sandbox, kind="execute",
+                excluded=worktree_mod.checkouts(place) if place else ()
             )
         except checks_mod.CheckConfigError as error:
             raise BridgeError(str(error)) from error
         resume_id = self._resolve_session(adapter.name, cwd, continue_session, conversation_id, "session")
         worker_exe = self._worker_executable(adapter)
-        prompt = (WORKER_CONTINUE_PROMPT if resume_id else WORKER_EXECUTE_PROMPT) + task
-        self._refuse_unsettled_plan(cwd)
+        tree = self._open_worktree(place, continue_session)
+        prompt = (WORKER_CONTINUE_PROMPT if resume_id else WORKER_EXECUTE_PROMPT) + worktree_note(place) + task
+        self._refuse_unsettled_plan(cwd, tree)
         created = self._create_job("execute", adapter.name, worker_exe, cwd, prompt, resume_id, timeout_seconds,
                                    use_sandbox, prompt_transport, metadata=metadata,
                                    checks_list=validated_checks,
-                                   model=model, effort=effort)
-        runner_info = self._start_runner(created["job_id"], created["job_dir"])
+                                   model=model, effort=effort, tree=tree)
+        runner_info = self._start_runner(created["job_id"], created["job_dir"], tree)
         return {"job_id": created["job_id"], "job_dir": created["job_dir"], "worker": adapter.name,
                 "state": RUNNING, "working_dir": cwd, "conversation_id": resume_id,
                 "timeout_seconds": timeout_seconds, "runner": runner_info, "metadata": metadata,
                 "checks": validated_checks,
-                "model": _model_block({"model": model, "effort": effort}, None)}
+                "model": _model_block({"model": model, "effort": effort}, None),
+                "worktree": tree}
 
     # ---- poll / cancel / list / cleanup ------------------------------------------------
 
@@ -889,6 +981,7 @@ class Bridge:
             "worker_finished": worker_finished,
             "model": _model_block(request, result),
             "metadata": request.get("metadata") if isinstance(request.get("metadata"), dict) else None,
+            "worktree": request.get("worktree") if isinstance(request.get("worktree"), dict) else None,
         }
 
     def wait(self, job_id: str, wait_seconds=0, interval: float = POLL_INTERVAL_S) -> dict:
@@ -1063,13 +1156,14 @@ class Bridge:
             unsettled.append(job_id)
         return unsettled
 
-    def _refuse_unsettled_plan(self, cwd: str) -> None:
+    def _refuse_unsettled_plan(self, cwd: str, tree: Optional[dict] = None) -> None:
         """No new turn on a directory whose last plan has not been rolled back yet: the late
         rollback would revert the new turn's work."""
         unsettled = self.settle_plans(cwd)
         if unsettled:
             raise BridgeError(f"working directory '{cwd}' is busy: plan job {unsettled[0]} is still running "
-                              f"or its snapshot rollback is pending. Poll that job first.")
+                              f"or its snapshot rollback is pending. Poll that job first."
+                              + self._worktree_kept(tree))
 
     def _jobs_created_since(self, cwd: str, since_iso: str, exclude: str) -> Optional[str]:
         key = working_dir_key(cwd)
@@ -1088,7 +1182,7 @@ class Bridge:
 
     def plan(self, worker: str, task: str, working_dir: str = "", continue_session: bool = False,
              conversation_id: str = "", timeout_seconds=300,
-             model: str = "", effort: str = "") -> dict:
+             model: str = "", effort: str = "", worktree: str = "") -> dict:
         """Read-only planning turn: snapshot -> job -> wait -> rollback. Unlike execute this
         waits, because the rollback has to follow the turn; the job itself is persistent and is
         rolled back by the next bridge if this one dies in between."""
@@ -1099,15 +1193,17 @@ class Bridge:
         task = self._check_task(task)
         timeout_seconds = self._check_timeout(timeout_seconds)
         self._refuse_recursive_delegation()
-        cwd = self._resolve_cwd(working_dir, for_plan=True)
+        place = self._locate_worktree(worktree, working_dir)
+        cwd = place.cwd if place else self._resolve_cwd(working_dir, for_plan=True)
         resume_id = self._resolve_session(adapter.name, cwd, continue_session, conversation_id, "planning session")
         worker_exe = self._worker_executable(adapter)
-        self._refuse_unsettled_plan(cwd)
-        with _store_errors():
+        tree = self._open_worktree(place, continue_session)
+        self._refuse_unsettled_plan(cwd, tree)
+        with _store_errors(self._worktree_kept(tree)):
             owner = self.store.lock_owner(cwd)
         if owner:
             raise BridgeError(f"working directory '{cwd}' is busy: job {owner} is still active. "
-                              f"Poll or cancel that job first.")
+                              f"Poll or cancel that job first." + self._worktree_kept(tree))
 
         # The snapshot is taken before the job exists: copying a large project takes longer
         # than the store's startup grace, and a job without a runner would be declared dead.
@@ -1117,12 +1213,15 @@ class Bridge:
             snapshot = DirectorySnapshot(cwd, os.path.join(staging, SNAPSHOT_DIR))
         except OSError as error:
             shutil.rmtree(staging, ignore_errors=True)
-            raise BridgeError(f"the workspace snapshot failed: {error}") from error
+            raise BridgeError(f"the workspace snapshot failed: {error}" + self._worktree_kept(tree)) from error
+        except BridgeError as error:
+            raise BridgeError(str(error) + self._worktree_kept(tree)) from error
         try:
             metadata = telemetry.normalize_metadata()
-            created = self._create_job("plan", adapter.name, worker_exe, cwd, WORKER_PLAN_PROMPT + task,
+            created = self._create_job("plan", adapter.name, worker_exe, cwd,
+                                       WORKER_PLAN_PROMPT + worktree_note(place) + task,
                                        resume_id, timeout_seconds, False, "auto", metadata=metadata,
-                                       model=model, effort=effort)
+                                       model=model, effort=effort, tree=tree)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
@@ -1131,7 +1230,7 @@ class Bridge:
             intruder = self._jobs_created_since(cwd, snapshot_started, exclude=job_id)
             if intruder:
                 raise BridgeError(f"job {intruder} used '{cwd}' while it was being snapshotted; "
-                                  f"the plan was not started. Try again.")
+                                  f"the plan was not started. Try again." + self._worktree_kept(tree))
             os.rename(os.path.join(staging, SNAPSHOT_DIR), os.path.join(job_dir, SNAPSHOT_DIR))
             snapshot.backup_dir = os.path.join(job_dir, SNAPSHOT_DIR)
             snapshot.save(os.path.join(job_dir, SNAPSHOT_MANIFEST))    # from here on a rollback is owed
@@ -1143,7 +1242,7 @@ class Bridge:
             shutil.rmtree(staging, ignore_errors=True)
 
         try:
-            self._start_runner(job_id, job_dir)
+            self._start_runner(job_id, job_dir, tree)
         except BridgeError:
             self._settle_plan(job_id, job_dir, immediate=True)
             raise
@@ -1317,6 +1416,59 @@ def _telemetry_lines(view: dict) -> str:
                 f"prompt {prompt_ch} chars, response {resp_ch} chars\n")
     text += _metadata_line(view)
     return text
+
+
+def _worktree_line(tree: Optional[dict]) -> str:
+    if not tree:
+        return ""
+    line = (f"- **Worktree**: `{tree.get('name')}` ({'created' if tree.get('created') else 'reused'}) | "
+            f"{tree.get('branch')} | base {str(tree.get('base'))[:12]}")
+    if not tree.get("created") and type(tree.get("behind")) is int:
+        source = _escape_inline(str(tree.get("source_branch") or "the detached HEAD of working_dir"))
+        line += f" | {tree['behind']} commits behind {source}"
+    if tree.get("lost"):
+        line += f" | {tree['lost']} tracked files missing"
+    return line + "\n"
+
+
+def _worktree_missing_line(tree: Optional[dict], only_created: bool = False) -> str:
+    """Untracked and ignored files of the project that the worktree does not have."""
+    missing = tree.get("missing") if tree and (tree.get("created") or not only_created) else None
+    if not isinstance(missing, dict) or not missing.get("count"):
+        return ""
+    names = [_escape_inline(str(name)) for name in missing.get("names") or []]
+    more = missing["count"] - len(names)
+    return (f"- **Not in the worktree** ({missing['count']} untracked or ignored): " + ", ".join(names)
+            + (f" (+{more} more)" if more > 0 else "") + "\n")
+
+
+def _worktree_result_lines(view: dict) -> str:
+    """What the Master has to know and do after an execute job in a worktree."""
+    tree = view.get("worktree")
+    if not tree:
+        return ""
+    result = view.get("result") or {}
+    path, base = tree.get("path"), str(tree.get("base"))[:12]
+    changes = result.get("changes") if isinstance(result.get("changes"), dict) else {}
+    git_info = changes.get("git") if isinstance(changes.get("git"), dict) else {}
+    lines = ""
+    if git_info.get("branch_before") != git_info.get("branch_after"):
+        lines += ("- **Worktree Warning**: the branch of the worktree was switched during the job "
+                  "(see Git above); the Worker was told not to\n")
+    if git_info.get("head_before") != git_info.get("head_after"):
+        lines += ("- **Worktree Warning**: HEAD of the worktree moved during the job, for example by a commit "
+                  "(see Git above); the Worker was told not to\n")
+    if _did_checks_run(result):
+        lines += ("- **Checks Caution**: the checks ran in the worktree; a package installed in editable mode can "
+                  "still import the code of the main checkout\n")
+        checks_block = _checks_block(result)
+        if checks_block["passed"] != checks_block["total"]:
+            lines += _worktree_missing_line(tree)
+    return (lines + f"- **Integration**: the bridge committed and merged nothing. Review with "
+            f"`git -C \"{path}\" status` and `git -C \"{path}\" diff {base}`, commit there, "
+            f"then merge {tree.get('branch')}\n"
+            f"- **Outside the worktree**: writes there are not covered by this report; run "
+            f"`git -C \"{tree.get('source_dir')}\" status` in the main checkout too\n")
 
 
 MAX_POLL_PATHS = 40
@@ -1592,7 +1744,7 @@ def format_job(view: dict) -> str:
         phase = view.get("phase")
         is_checking = isinstance(phase, str) and phase.startswith("checks ")
         beat = view.get("heartbeat")
-        text = (f"### [WORKER JOB RUNNING]\n{_common_lines(view)}"
+        text = (f"### [WORKER JOB RUNNING]\n{_common_lines(view)}{_worktree_line(view.get('worktree'))}"
                 + _model_line(view) +
                 f"- **Phase**: {phase} ({view.get('liveness')}"
                 + (f": {view['liveness_detail']}" if view.get("liveness_detail") else "") + ")\n")
@@ -1633,7 +1785,7 @@ def format_job(view: dict) -> str:
         return text + f"- **Next**: worker_poll(job_id=\"{view['job_id']}\", wait_seconds=60)\n"
 
     result = view.get("result") or {}
-    text = (f"### [WORKER RESULT ENVELOPE]\n{_common_lines(view)}"
+    text = (f"### [WORKER RESULT ENVELOPE]\n{_common_lines(view)}{_worktree_line(view.get('worktree'))}"
             + _model_line(view) +
             f"- **Turn Duration**: {_duration(result.get('turn_duration_s'))} "
             f"(Session Lifetime: {_duration(result.get('session_lifetime_s'))})\n"
@@ -1644,6 +1796,7 @@ def format_job(view: dict) -> str:
     elif view.get("kind") == "execute" or isinstance(result.get("changes"), dict):
         text += _changes_lines(view)
         text += _checks_summary_lines(result)
+        text += _worktree_result_lines(view)
     text += _checks_output_section(result)
     text += f"\n#### Worker Response:\n{result.get('response') or '(none)'}"
     if result.get("stderr_tail"):
@@ -1693,6 +1846,7 @@ def format_plan(view: dict) -> str:
             f"- **Job ID**: `{view['job_id']}` ({view['state']})\n"
             f"- **Conversation ID**: `{view.get('conversation_id') or ''}`\n"
             f"- **Directory**: `{view.get('working_dir')}`\n"
+            f"{_worktree_line(view.get('worktree'))}{_worktree_missing_line(view.get('worktree'), only_created=True)}"
             + _model_line(view) +
             f"- **Turn Duration**: {_duration(result.get('turn_duration_s'))} "
             f"(Session Lifetime: {_duration(result.get('session_lifetime_s'))})\n"
@@ -1712,6 +1866,7 @@ def format_started(started: dict) -> str:
             f"- **Job ID**: `{started['job_id']}`\n"
             f"- **State**: {RUNNING}\n"
             f"- **Directory**: `{started['working_dir']}`\n"
+            f"{_worktree_line(started.get('worktree'))}{_worktree_missing_line(started.get('worktree'), only_created=True)}"
             f"- **Conversation ID**: "
             + (f"`{conversation}` (resuming)" if conversation else "(new session; reported when the job ends)") + "\n"
             + _model_line(started)
