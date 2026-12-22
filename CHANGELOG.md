@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## 1.1.0
+## 1.1.0 - 2026-12-22
 
 **To update**: get the new version, run `python install.py`, then restart the client. Until the restart it keeps using the old version of the bridge. If you pasted the instructions by hand for 1.0.0, the installer tells you which section to delete first.
 
