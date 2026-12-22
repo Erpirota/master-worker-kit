@@ -132,6 +132,16 @@ class CheckTests(EvidenceBaseTestCase):
             self.assertEqual([i["outcome"] for i in block["items"]], ["not_run"]*2)
             self.assertIn(reason, block["items"][0]["detail"])
 
+    def test_a_cancellation_between_two_checks_is_not_a_result(self):
+        cancel = Path(self.tmp, "cancel")
+        first = python("-c", f"open({str(cancel)!r}, 'w').close()")
+        block = checks.run_checks([first, OK], working_dir=self.workdir(), job_dir=self.tmp, job_id="test",
+                                  cancel_path=str(cancel), heartbeat_interval_s=1, on_phase=lambda _: None,
+                                  on_heartbeat=lambda: None, on_progress=lambda _: None)
+        self.assertEqual([i["outcome"] for i in block["items"]], ["passed", "not_run"])
+        row = telemetry.ledger_entry({}, {}, {"checks": block})
+        self.assertEqual((row["checks_passed"], row["checks_total"]), (None, None))
+
     def test_C7_cancel_C13_busy(self):
         jid = self.start_tree()["job_id"]
         with self.assertRaisesRegex(bridgecore.BridgeError, "busy"):

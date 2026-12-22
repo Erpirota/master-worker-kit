@@ -17,7 +17,9 @@ Usage:
     python bridge.py --jobs [--state RUNNING] [--dir <path>] [--limit 20]
     python bridge.py --cleanup [--older-than-days 30] [--delete]
     python bridge.py --status
+    python bridge.py --stats
 
+--dir is the current directory if left out; --jobs then lists every directory. --help lists every option.
 Ctrl+C while following a job only stops following it: the job keeps running.
 """
 
@@ -51,8 +53,8 @@ def main(argv=None) -> int:
                         help="Continue previous conversation of this Worker in the target directory")
     parser.add_argument("--conversation", type=str, default="", help="Resume specific conversation/session/thread ID")
     parser.add_argument("--plan", action="store_true", help="Run in plan mode (with snapshot rollback guard)")
-    parser.add_argument("--dir", type=str, default="", help="Target working directory")
-    parser.add_argument("--sandbox", action="store_true", help="Confine writes to the project (codex only)")
+    parser.add_argument("--dir", type=str, default="", help="Target working directory (default: the current one; for --jobs: all)")
+    parser.add_argument("--sandbox", action="store_true", help="Confine writes to the project and the temporary folder (codex only)")
     parser.add_argument("--timeout", type=float, default=None, help="Timeout of the turn in seconds")
     parser.add_argument("--prompt-transport", choices=bridgecore.jobstore.PROMPT_TRANSPORTS, default="auto",
                         help="How the prompt reaches the Worker CLI (default: auto)")

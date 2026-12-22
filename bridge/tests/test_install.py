@@ -53,7 +53,7 @@ def snapshot(folder):
 class InstallTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="install_test_"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(shutil.rmtree, self.tmp, onexc=install._delete_read_only)
         self.home = os.path.join(self.tmp, "home")
         self.local = os.path.join(self.tmp, "local")
         os.makedirs(self.home)

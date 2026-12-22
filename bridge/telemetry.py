@@ -304,11 +304,12 @@ def ledger_entry(request: Any, status: Any, result: Any) -> dict:
     if checks_obj is not None and checks_obj.get("skipped") is None:
         items = checks_obj.get("items")
         valid = [it for it in items if isinstance(it, dict)] if isinstance(items, list) else []
-        outcomes = [it.get("outcome") for it in valid]
+        # A cancellation between two checks leaves the next one not_run, with this detail.
+        cancelled = any(it.get("outcome") == "cancelled" or it.get("detail") == "cancelled by Master" for it in valid)
         any_ran = any(it.get("outcome") in ("passed", "failed", "timed_out", "output_limit")
                       or (it.get("outcome") == "not_run" and it.get("log")) for it in valid)
         cp, ct = checks_obj.get("passed"), checks_obj.get("total")
-        if (any_ran and "cancelled" not in outcomes
+        if (any_ran and not cancelled
                 and isinstance(cp, int) and not isinstance(cp, bool) and cp >= 0
                 and isinstance(ct, int) and not isinstance(ct, bool) and ct > 0):
             checks_passed = cp

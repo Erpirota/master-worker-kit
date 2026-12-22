@@ -83,27 +83,31 @@ def worker_execute(
         working_dir: Absolute path of the target project directory (required).
         continue_session: Set to True to continue the previous session of this Worker in working_dir.
         conversation_id: Optional explicit conversation/session/thread ID to resume. Overrides continue_session lookup.
-        use_sandbox: Confine writes to the project directory. Only "codex" can enforce it; refused for the others.
+            With a worktree that does not exist yet, continue_session=True is refused all the same.
+        use_sandbox: Confine writes to the project directory and the temporary folder. Only "codex" can enforce it;
+            refused for the others.
         timeout_seconds: Time the Worker gets before the job is ended as TIMED_OUT (default 900 / 15 minutes).
         prompt_transport: "auto" (default), "argv" or "file": how the prompt reaches the Worker CLI.
-        purpose: Optional purpose label (e.g. feature, bugfix, rework, verification, research, refactor - free text).
+        purpose: Optional purpose label, free text of at most 64 characters (e.g. feature, bugfix, rework, refactor).
         milestone: Optional milestone name (at most 64 characters).
         round: Optional round/attempt number (e.g. 0 = first attempt, 1 = first rework).
         task_class: Optional categorization for the task (at most 64 characters).
         parent_job_id: Optional 32-character hex ID of the job a rework derives from.
         checks: Optional list of up to 10 non-interactive verification commands (at most 1000 characters
             each; no cmd.exe or unquoted shell operators, .ps1/.py must call the interpreter, incompatible with use_sandbox=True)
-            that the runner executes itself after a SUCCEEDED Worker turn within a shared 600s budget.
+            that the bridge runs itself after a SUCCEEDED Worker turn, with the user's full rights and within a
+            shared 600s budget. A failed check does not change the Worker's Status.
         model: Optional model name, passed to the Worker CLI as it is. Empty: the CLI decides. Pass model and
             effort only when the user asked for them or their instructions name them: they change the cost.
-            A resumed session does not inherit them from the earlier job: repeat them for a rework.
+            A resumed session does not inherit them from the earlier job: repeat them for a rework. Only
+            "claude" reports the models it really used.
         effort: Optional reasoning effort, one lowercase word (e.g. low, medium, high). Empty: the CLI decides.
         worktree: Optional name (lowercase letters, digits, hyphens; at most 40). The job then runs in the Git
             worktree <main worktree>.worktrees\\<name> on branch worker/<name>, created from the HEAD of
             working_dir if missing and reused if it exists. working_dir stays the project path. Creating it
             needs a checkout without uncommitted changes to tracked files; untracked and ignored files are not
             copied. Sessions belong to the worktree: pass the same name to continue or rework. The bridge
-            never commits, merges or removes a worktree.
+            never commits, merges or removes a worktree. A worktree does not confine the Worker.
 
     Returns:
         The job_id of the started job, or an [ERROR] line if the job could not be started.
@@ -154,7 +158,7 @@ async def worker_poll(job_id: str, wait_seconds: float = 0) -> str:
 def worker_cancel(job_id: str) -> str:
     """Asks a RUNNING Worker job to stop. The job's runner ends the whole Worker process tree and the
     job becomes CANCELLED; poll it to confirm. If the Worker has already ended and verification checks
-    are running, only the remaining checks stop. During finalizing the Worker's result is kept
+    are running, only the checks stop. During finalizing the Worker's result is kept
     and requested checks will not run. The job keeps its own final state.
 
     Args:

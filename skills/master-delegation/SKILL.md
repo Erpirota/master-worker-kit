@@ -44,7 +44,7 @@ Never split by file or by step (create file → add function → write test → 
 
 The Worker does not share the Master's context. A brief must stand alone: goal, relevant paths, decisions already taken, scope in/out, constraints, acceptance criteria with their commands, verification to run, and the return format. Template: `references/task-brief.md`.
 
-List acceptance commands in the brief and pass them as `checks` to `worker_execute`, one non-interactive command per entry. Never pass commands that modify files.
+List acceptance commands in the brief and pass them as `checks` to `worker_execute`, one non-interactive command per entry. The bridge runs them with the user's full rights, outside any sandbox: never pass commands that modify files, and leave `checks` out with `use_sandbox=True`.
 
 Before sending, note the baseline (current test result, `git status` if a repo) so acceptance can compare.
 
@@ -62,7 +62,7 @@ Pass `worktree="<short-name>"` to `worker_plan` and `worker_execute` when severa
 
 - Always pass `working_dir` as an absolute path. While a plan runs, nobody should edit that directory: every change in it is reverted.
 - `worker_plan` first for anything non-trivial, then `worker_execute` on the same Worker with `continue_session=True` so the Worker keeps the analysis.
-- Label every `worker_execute`: `purpose` (feature, bugfix, refactor), `round=0`, and `milestone` if there is one. `worker_status` uses the labels to compare the Workers.
+- Label every `worker_execute`: `purpose` (feature, bugfix, refactor), `round=0`, and `milestone` if there is one. `worker_status` uses `round` to show how often each Worker needed rework.
 - Rework goes to the same session / `conversation_id` with targeted feedback, not a new full brief.
 - A resumed session does not inherit `model` or `effort` from the earlier job: repeat them in every call, also from plan to execute.
 - Pass `model` or `effort` only when the user asked for one or their instructions name one: it changes the cost.

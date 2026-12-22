@@ -17,7 +17,7 @@ Verify with: <commands>
 Return: compact WORKER RESULT.
 ```
 
-Also pass `purpose="rework"`, `round=<n>` and `parent_job_id=<previous job id>`.
+Also pass `purpose="rework"`, `round=<n>` and `parent_job_id=<previous job id>`. Repeat the `worktree`, `checks`, `model` and `effort` of the job you are correcting: nothing is inherited, and without `worktree` the rework edits the main checkout.
 
 Rules:
 - One rework message covers all known gaps; do not drip them one at a time.

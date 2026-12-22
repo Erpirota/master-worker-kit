@@ -13,8 +13,8 @@ Exit code: 0 done or nothing to do, 1 error, 2 something was skipped.
 
 import sys
 
-if sys.platform != "win32" or sys.version_info < (3, 11):
-    sys.exit("master-worker-kit needs Windows and Python 3.11 or later.")
+if sys.platform != "win32" or sys.version_info < (3, 12):
+    sys.exit("master-worker-kit needs Windows and Python 3.12 or later.")
 
 import argparse
 import json

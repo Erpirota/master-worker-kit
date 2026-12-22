@@ -31,7 +31,10 @@ import evidence  # noqa: E402
 import jobstore  # noqa: E402
 from jobstore import CANCELLED, CRASHED, TIMED_OUT  # noqa: E402
 import runner  # noqa: E402
-import server  # noqa: E402
+# Importing server creates its Bridge, and with it the store directories: not in the real store.
+_import_store = tempfile.TemporaryDirectory()
+with mock.patch.dict(os.environ, LOCALAPPDATA=_import_store.name):
+    import server  # noqa: E402
 import telemetry  # noqa: E402
 import winjob  # noqa: E402
 

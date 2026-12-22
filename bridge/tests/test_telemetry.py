@@ -73,8 +73,12 @@ class BaseTelemetryTestCase(unittest.TestCase):
         b.store.worker_exit_grace_s = 0.5
         return b
 
-    def _cleanup(self):
+    def _cleanup(self):     # a runner that is still ending keeps its files open
+        self.assertTrue(wait_for(self._rmtree, timeout=10), f"left behind: {self.tmp}")
+
+    def _rmtree(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+        return not os.path.exists(self.tmp)
 
 
 class A1UsageTests(unittest.TestCase):
