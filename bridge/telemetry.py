@@ -75,6 +75,9 @@ LEDGER_KEYS = (
     "files_changed",
     "checks_passed",
     "checks_total",
+    "model",
+    "effort",
+    "models_reported",
 )
 
 _PARENT_JOB_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
@@ -187,6 +190,20 @@ def normalize_metadata(
         "round": norm_round,
         "task_class": norm_task_class,
         "parent_job_id": norm_parent,
+    }
+
+
+def _model_fields(req: dict, res: dict) -> dict:
+    """What was requested (from the request when the job has no model block) and what the CLI
+    reported. null when unknown."""
+    block = res.get("model") if isinstance(res.get("model"), dict) else None
+    model, effort = (block.get("requested"), block.get("effort")) if block else (req.get("model"), req.get("effort"))
+    reported = block.get("reported") if block else None
+    names = [name for name in reported if isinstance(name, str)] if isinstance(reported, list) else []
+    return {
+        "model": model if isinstance(model, str) and model else None,
+        "effort": effort if isinstance(effort, str) and effort else None,
+        "models_reported": names or None,
     }
 
 
@@ -327,6 +344,7 @@ def ledger_entry(request: Any, status: Any, result: Any) -> dict:
         "files_changed": files_changed,
         "checks_passed": checks_passed,
         "checks_total": checks_total,
+        **_model_fields(req, res),
     }
     return entry
 
@@ -372,7 +390,8 @@ def append_ledger(
                         prefix = b"\n"
                 line = json.dumps(entry, ensure_ascii=False)
                 line = line.replace("\r", " ").replace("\n", " ")
-                data = prefix + line.encode("utf-8") + b"\n"
+                # A lone surrogate becomes its own JSON escape instead of blocking every later line.
+                data = prefix + line.encode("utf-8", "backslashreplace") + b"\n"
                 lf.write(data)
                 lf.flush()
                 os.fsync(lf.fileno())

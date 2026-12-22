@@ -46,8 +46,8 @@ Worker CLI (`agy.exe` | `claude.exe` | `codex.exe`)
 
 | Tool | Purpose | Notes |
 |---|---|---|
-| `worker_plan` | Synchronous read-only architectural analysis and planning. | Required: `worker` (`"antigravity"` \| `"claude"` \| `"codex"`), `task` and an absolute `working_dir`. Protected by `DirectorySnapshot` rollback. Stores `conversation_id` for `continue_session=True`. |
-| `worker_execute` | Asynchronous task execution (code, tests, build, up to 3 self-repair attempts). | Required: `worker`, `task` and an absolute `working_dir`. Returns `job_id` immediately. Supports `continue_session`, `conversation_id`, `use_sandbox` (`codex` only, refused for the others), `timeout_seconds` (default 900), `prompt_transport` (`"auto"` \| `"argv"` \| `"file"`), optional `checks` (see below), and telemetry metadata. |
+| `worker_plan` | Synchronous read-only architectural analysis and planning. | Required: `worker` (`"antigravity"` \| `"claude"` \| `"codex"`), `task` and an absolute `working_dir`. Protected by `DirectorySnapshot` rollback. Stores `conversation_id` for `continue_session=True`. Optional `model` and `effort` (see below). |
+| `worker_execute` | Asynchronous task execution (code, tests, build, up to 3 self-repair attempts). | Required: `worker`, `task` and an absolute `working_dir`. Returns `job_id` immediately. Supports `continue_session`, `conversation_id`, `use_sandbox` (`codex` only, refused for the others), `timeout_seconds` (default 900), `prompt_transport` (`"auto"` \| `"argv"` \| `"file"`), optional `checks`, `model` and `effort` (see below), and telemetry metadata. |
 | `worker_poll` | Returns state, heartbeat progress, and terminal `WORKER RESULT`. | `wait_seconds` supports long-polling (0 to 300s). Repeat until `State` is no longer `RUNNING`. |
 | `worker_cancel` | Requests cancellation of a `RUNNING` job. | Runner terminates the entire Worker Job Object tree and state becomes `CANCELLED`. If the Worker has already ended and the runner is finalizing, the job keeps its own final state. |
 | `worker_jobs` | Lists persistent jobs, newest first. | Optional filters: `state`, `working_dir`, `limit` (default 10, max 200). |
@@ -55,6 +55,23 @@ Worker CLI (`agy.exe` | `claude.exe` | `codex.exe`)
 | `worker_status` | Checks every Worker CLI concurrently (`--version`), job store counts, per-Worker statistics, recovery summary, and cached sessions. | Reports `ONLINE` if at least one Worker CLI works. |
 
 ---
+
+### Model and effort
+
+`worker_execute` and `worker_plan` take an optional `model` and `effort` (`--model` and `--effort` on the CLI). Empty means that no flag is passed and the CLI decides.
+Only the shape is checked, before a job exists and again in the runner, because the CLIs change their names often. `model`: 1 to 128 characters, first a letter or digit, then letters, digits, `. _ : / @ [ ] ( ) -` and spaces inside. `effort`: one lowercase word of up to 16 letters.
+
+| Worker | Flags |
+|---|---|
+| `antigravity`, `claude` | `--model M`, `--effort E` |
+| `codex` | `--model M`, `-c model_reasoning_effort="E"`, before `resume` |
+
+When `effort` is passed to `claude`, `CLAUDE_CODE_EFFORT_LEVEL` is removed from the Worker's environment, because it can win over the flag.
+A resumed session does not inherit `model` or `effort` from the earlier job: repeat them.
+
+The values are what was requested, not proof of what was used. `result.json` has `model`: `{requested, effort, reported, warning}`, or `null` when nothing was requested or reported.
+`reported` lists the models in the `modelUsage` of the `claude` result and is `null` for the other CLIs. `warning` is the line of `stderr.log` in which `claude` says that it does not know the effort: it then goes on with its default.
+The ledger stores `model`, `effort` and `models_reported`.
 
 ### Verification checks
 
@@ -97,7 +114,7 @@ Each job resides in `jobs\<job_id>\`:
 | `bootstrap.json`, `bootstrap.log` | bootstrapper | Detached runner PID + creation time, pinned bootstrapper PID flag. |
 | `status.json` | runner / recovery | State, phase (`starting`, `scanning`, `running`, `finalizing`), `runner` and `worker_process` `(pid, creation_time)`, exit info. |
 | `heartbeat.json` | runner | Beat every ~5s: elapsed time, stdout/stderr byte sizes, `worker_alive`. |
-| `result.json` | runner / recovery | Terminal state, `worker_status`, `conversation_id`, `transport` details, `telemetry`, `changes` (`execute` evidence block; `null` for plans), response text. |
+| `result.json` | runner / recovery | Terminal state, `worker_status`, `conversation_id`, `transport` details, `telemetry`, `changes` (`execute` evidence block; `null` for plans), `model`, response text. |
 | `stdout.log`, `stderr.log`, `runner.log` | Worker / runner | Streamed raw output logs (never buffered in memory). |
 | `snapshot\`, `snapshot.json`, `rollback.json`, `reverted\` | bridge | Plans only: workspace copy (deleted after the rollback), its manifest, the rollback record, and the files it took away. |
 | `cancel.request` | bridge | Persistent cancellation signal read by the runner loop. |

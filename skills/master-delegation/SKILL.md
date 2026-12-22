@@ -54,6 +54,8 @@ Before sending, note the baseline (current test result, `git status` if a repo) 
 - `worker_plan` first for anything non-trivial, then `worker_execute` on the same Worker with `continue_session=True` so the Worker keeps the analysis.
 - Label every `worker_execute`: `purpose` (feature, bugfix, refactor), `round=0`, and `milestone` if there is one. `worker_status` uses the labels to compare the Workers.
 - Rework goes to the same session / `conversation_id` with targeted feedback, not a new full brief.
+- A resumed session does not inherit `model` or `effort` from the earlier job: repeat them in every call, also from plan to execute.
+- Pass `model` or `effort` only when the user asked for one or their instructions name one: it changes the cost.
 
 ## Context discipline
 

@@ -272,6 +272,14 @@ class A4LedgerTests(BaseTelemetryTestCase):
         self.assertIn("corrupt1", job_ids)
         self.assertIn("valid1", job_ids)
 
+    def test_a_lone_surrogate_does_not_block_the_ledger(self):
+        path, lock = os.path.join(self.tmp, "l", "jobs.jsonl"), os.path.join(self.tmp, "l", "lock")
+        telemetry.append_ledger(path, lock, {"job_id": "a", "purpose": "x\ud800"})
+        telemetry.append_ledger(path, lock, {"job_id": "b"})
+        with open(path, encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual(rows, [{"job_id": "a", "purpose": "x\ud800"}, {"job_id": "b"}])
+
     def test_concurrent_appends_multithread_and_multiprocess(self):
         ledger_path = os.path.join(self.store_root, "telemetry", "jobs.jsonl")
         lock_path = os.path.join(self.store_root, "locks", ".ledger")

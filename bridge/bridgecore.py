@@ -713,8 +713,10 @@ class Bridge:
     def _create_job(self, kind: str, worker_name: str, worker_exe: str, cwd: str, prompt: str,
                     resume_id: Optional[str], timeout_seconds, use_sandbox: bool,
                     prompt_transport: str, metadata: Optional[dict] = None,
-                    checks_list: Optional[List[str]] = None) -> dict:
+                    checks_list: Optional[List[str]] = None,
+                    model: Optional[str] = None, effort: Optional[str] = None) -> dict:
         extra = {"kind": kind, "worker_pre_args": list(self.worker_pre_args)}
+        extra.update(model=model, effort=effort)
         if metadata is not None:
             extra["metadata"] = metadata
         if checks_list:
@@ -756,13 +758,16 @@ class Bridge:
                 conversation_id: str = "", use_sandbox: bool = False, timeout_seconds=900,
                 prompt_transport: str = "auto", purpose: str = "", milestone: str = "",
                 round_number: Optional[int] = None, task_class: str = "", parent_job_id: str = "",
-                checks: Optional[List[str]] = None) -> dict:
-        """Creates the job, starts its runner and returns without waiting for the Worker."""
+                checks: Optional[List[str]] = None,
+                model: str = "", effort: str = "") -> dict:
+        """Creates the job, starts its runner and returns without waiting for the Worker.
+        A resumed session does not inherit model or effort from the earlier job."""
         self.ensure_started()
         adapter = workers.get_worker(worker)
         if not isinstance(use_sandbox, bool):
             raise BridgeError("use_sandbox must be true or false")
         adapter.validate_options("execute", use_sandbox)
+        model, effort = workers.check_model_options(model, effort)
         task = self._check_task(task)
         timeout_seconds = self._check_timeout(timeout_seconds)
         if prompt_transport not in jobstore.PROMPT_TRANSPORTS:
@@ -791,12 +796,14 @@ class Bridge:
         self._refuse_unsettled_plan(cwd)
         created = self._create_job("execute", adapter.name, worker_exe, cwd, prompt, resume_id, timeout_seconds,
                                    use_sandbox, prompt_transport, metadata=metadata,
-                                   checks_list=validated_checks)
+                                   checks_list=validated_checks,
+                                   model=model, effort=effort)
         runner_info = self._start_runner(created["job_id"], created["job_dir"])
         return {"job_id": created["job_id"], "job_dir": created["job_dir"], "worker": adapter.name,
                 "state": RUNNING, "working_dir": cwd, "conversation_id": resume_id,
                 "timeout_seconds": timeout_seconds, "runner": runner_info, "metadata": metadata,
-                "checks": validated_checks}
+                "checks": validated_checks,
+                "model": _model_block({"model": model, "effort": effort}, None)}
 
     # ---- poll / cancel / list / cleanup ------------------------------------------------
 
@@ -880,6 +887,7 @@ class Bridge:
             "changes": changes_block if isinstance(changes_block, dict) else None,
             "checks": checks_block, "checks_requested": bool(request.get("checks")),
             "worker_finished": worker_finished,
+            "model": _model_block(request, result),
             "metadata": request.get("metadata") if isinstance(request.get("metadata"), dict) else None,
         }
 
@@ -1079,13 +1087,15 @@ class Bridge:
         return None
 
     def plan(self, worker: str, task: str, working_dir: str = "", continue_session: bool = False,
-             conversation_id: str = "", timeout_seconds=300) -> dict:
+             conversation_id: str = "", timeout_seconds=300,
+             model: str = "", effort: str = "") -> dict:
         """Read-only planning turn: snapshot -> job -> wait -> rollback. Unlike execute this
         waits, because the rollback has to follow the turn; the job itself is persistent and is
         rolled back by the next bridge if this one dies in between."""
         self.ensure_started()
         adapter = workers.get_worker(worker)
         adapter.validate_options("plan", False)
+        model, effort = workers.check_model_options(model, effort)
         task = self._check_task(task)
         timeout_seconds = self._check_timeout(timeout_seconds)
         self._refuse_recursive_delegation()
@@ -1111,7 +1121,8 @@ class Bridge:
         try:
             metadata = telemetry.normalize_metadata()
             created = self._create_job("plan", adapter.name, worker_exe, cwd, WORKER_PLAN_PROMPT + task,
-                                       resume_id, timeout_seconds, False, "auto", metadata=metadata)
+                                       resume_id, timeout_seconds, False, "auto", metadata=metadata,
+                                       model=model, effort=effort)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
@@ -1336,6 +1347,34 @@ def _escape_inline(value: str) -> str:
     return "".join(out)
 
 
+def _model_block(request: dict, result: Optional[dict]) -> Optional[dict]:
+    """The model block of result.json, else what request.json asked for, else None."""
+    block = result.get("model") if isinstance(result, dict) else None
+    if isinstance(block, dict):
+        return block
+    if not (request.get("model") or request.get("effort")):
+        return None
+    return {"requested": request.get("model"), "effort": request.get("effort"), "reported": None, "warning": None}
+
+
+def _model_line(data: dict) -> str:
+    """Requested is never "used": the CLI decides. Only a result can say what was reported."""
+    block = data.get("model")
+    if not isinstance(block, dict):
+        return ""
+    requested = [label + _escape_inline(str(value))
+                 for label, value in (("", block.get("requested")), ("effort ", block.get("effort"))) if value]
+    parts = ["requested " + ", ".join(requested)] if requested else []
+    reported = block.get("reported")
+    if isinstance(reported, list) and reported:
+        parts.append("reported by the CLI: " + ", ".join(_escape_inline(str(name)) for name in reported))
+    elif isinstance((data.get("result") or {}).get("model"), dict):
+        parts.append("not reported")
+    if block.get("warning"):
+        parts.append("warning: " + _escape_inline(str(block["warning"])))
+    return f"- **Model**: {' | '.join(parts)}\n" if parts else ""
+
+
 def _extract_files_claim(response: str) -> Optional[str]:
     """Last 'Files changed:' line from the Worker's response, visibly escaped and cut at 300 chars."""
     if not isinstance(response, str) or not response:
@@ -1554,6 +1593,7 @@ def format_job(view: dict) -> str:
         is_checking = isinstance(phase, str) and phase.startswith("checks ")
         beat = view.get("heartbeat")
         text = (f"### [WORKER JOB RUNNING]\n{_common_lines(view)}"
+                + _model_line(view) +
                 f"- **Phase**: {phase} ({view.get('liveness')}"
                 + (f": {view['liveness_detail']}" if view.get("liveness_detail") else "") + ")\n")
         if is_checking:
@@ -1594,6 +1634,7 @@ def format_job(view: dict) -> str:
 
     result = view.get("result") or {}
     text = (f"### [WORKER RESULT ENVELOPE]\n{_common_lines(view)}"
+            + _model_line(view) +
             f"- **Turn Duration**: {_duration(result.get('turn_duration_s'))} "
             f"(Session Lifetime: {_duration(result.get('session_lifetime_s'))})\n"
             + _telemetry_lines(view)
@@ -1652,6 +1693,7 @@ def format_plan(view: dict) -> str:
             f"- **Job ID**: `{view['job_id']}` ({view['state']})\n"
             f"- **Conversation ID**: `{view.get('conversation_id') or ''}`\n"
             f"- **Directory**: `{view.get('working_dir')}`\n"
+            + _model_line(view) +
             f"- **Turn Duration**: {_duration(result.get('turn_duration_s'))} "
             f"(Session Lifetime: {_duration(result.get('session_lifetime_s'))})\n"
             + _telemetry_lines(view)
@@ -1672,6 +1714,7 @@ def format_started(started: dict) -> str:
             f"- **Directory**: `{started['working_dir']}`\n"
             f"- **Conversation ID**: "
             + (f"`{conversation}` (resuming)" if conversation else "(new session; reported when the job ends)") + "\n"
+            + _model_line(started)
             + meta_line
             + f"- **Timeout**: {started['timeout_seconds']}s\n"
             f"- **Next**: worker_poll(job_id=\"{started['job_id']}\", wait_seconds=60) until the State is no "

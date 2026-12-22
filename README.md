@@ -137,6 +137,8 @@ Pass `checks=["python -m pytest -q"]` to `worker_execute` or repeat `--check` on
 After a successful turn the bridge runs up to ten commands and reports their exit codes and last output lines.
 Check failures leave the Worker status unchanged.
 
+To choose the model or the reasoning effort, ask for it ("use Codex with high effort"). The Master passes `model` and `effort` to `worker_plan` and `worker_execute`; from a terminal use `--model` and `--effort`. Without them the CLI decides. The report shows what was requested and, for Claude only, the models the CLI reported.
+
 ### Large projects
 
 `worker_plan` copies the project first, so it can undo changes. Caches and dependencies such as `node_modules` are left out. Build folders such as `target`, `build` or `bin` are left out when Git ignores them. Above 1 GB the plan is refused with the largest folders listed; to change the limit, set `MASTER_WORKER_SNAPSHOT_MAX_MB`.

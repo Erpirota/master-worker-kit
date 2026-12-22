@@ -47,6 +47,11 @@ _STRIP_ENV_PREFIXES = (
 
 _BARE_TOML_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
+# Shape only: the CLIs change their model names and effort levels too often for a list.
+MAX_MODEL_CHARS = 128
+_MODEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9._:/@\[\]() -]*[A-Za-z0-9._:/@\[\]()-])?\Z")
+_EFFORT_RE = re.compile(r"\A[a-z]{1,16}\Z")
+
 _TOML_ESCAPES = {
     "\\": "\\\\",
     '"': '\\"',
@@ -76,6 +81,31 @@ def clean_worker_env(environ: Optional[Mapping[str, str]] = None) -> Dict[str, s
             continue
         cleaned[str(key)] = str(value)
     return cleaned
+
+
+def check_model_options(model, effort) -> tuple:
+    """(model, effort) as they go to the Worker CLI, None for each one not requested ("" or None).
+    Raises BridgeError on any other value that does not have the right shape."""
+    if model is None or model == "":
+        model = None
+    elif not isinstance(model, str) or len(model) > MAX_MODEL_CHARS or not _MODEL_RE.fullmatch(model):
+        raise BridgeError(f"model must be 1 to {MAX_MODEL_CHARS} characters: first a letter or digit, then letters, "
+                          f"digits, . _ : / @ [ ] ( ) - and spaces inside")
+    if effort is None or effort == "":
+        effort = None
+    elif not isinstance(effort, str) or not _EFFORT_RE.fullmatch(effort):
+        raise BridgeError("effort must be one lowercase word of 1 to 16 letters (a-z)")
+    return model, effort
+
+
+def _model_flags(request: dict) -> List[str]:
+    """['--model', M, '--effort', E], each pair only when requested."""
+    flags: List[str] = []
+    if request.get("model"):
+        flags += ["--model", request["model"]]
+    if request.get("effort"):
+        flags += ["--effort", request["effort"]]
+    return flags
 
 
 def _is_exe(path: Optional[str]) -> bool:
@@ -205,6 +235,14 @@ class WorkerAdapter:
     def parse_output(self, text: str) -> Optional[dict]:
         raise NotImplementedError
 
+    def adjust_env(self, env: Dict[str, str], request: dict) -> Dict[str, str]:
+        """The environment of the Worker, given the one of clean_worker_env."""
+        return env
+
+    def effort_warning(self, stderr_path: str) -> Optional[str]:
+        """The line of stderr.log saying that the CLI ignored the requested effort, or None."""
+        return None
+
 
 class AntigravityWorker(WorkerAdapter):
     name = "antigravity"
@@ -247,6 +285,7 @@ class AntigravityWorker(WorkerAdapter):
             command.append("--disable-slash-commands")
         if request.get("continue_session") and request.get("conversation_id"):
             command += ["--conversation", request["conversation_id"]]
+        command += _model_flags(request)
         return command
 
     def parse_output(self, text: str) -> Optional[dict]:
@@ -296,6 +335,7 @@ class AntigravityWorker(WorkerAdapter):
             "duration_seconds": duration_seconds,
             "num_turns": _int_or_none(raw.get("num_turns")),
             "usage": usage,
+            "models": None,
         }
 
 
@@ -350,7 +390,25 @@ class ClaudeWorker(WorkerAdapter):
             command.append("--dangerously-skip-permissions")
         if transport == "file":
             command += ["--add-dir", job_dir]
+        command += _model_flags(request)
         return command
+
+    def adjust_env(self, env: Dict[str, str], request: dict) -> Dict[str, str]:
+        """CLAUDE_CODE_EFFORT_LEVEL can win over --effort, so it goes when an effort is requested."""
+        if not request.get("effort"):
+            return env
+        return {key: value for key, value in env.items() if key.upper() != "CLAUDE_CODE_EFFORT_LEVEL"}
+
+    def effort_warning(self, stderr_path: str) -> Optional[str]:
+        """Claude only warns about an effort it does not know, then uses its default."""
+        try:
+            with open(stderr_path, "rb") as f:
+                for line in iter(lambda: f.readline(65536), b""):    # bounded: a line may be huge
+                    if b"Unknown --effort value" in line:
+                        return line.decode("utf-8", errors="replace").strip()[:300]
+        except OSError:
+            pass
+        return None
 
     def parse_output(self, text: str) -> Optional[dict]:
         stripped = (text or "").strip()
@@ -407,6 +465,7 @@ class ClaudeWorker(WorkerAdapter):
             else None
         )
         denials = raw.get("permission_denials")
+        model_usage = raw.get("modelUsage")
 
         raw_usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else None
         if raw_usage is not None:
@@ -448,6 +507,7 @@ class ClaudeWorker(WorkerAdapter):
             "duration_seconds": duration_seconds,
             "num_turns": _int_or_none(raw.get("num_turns")),
             "usage": usage,
+            "models": sorted(model_usage) if isinstance(model_usage, dict) else None,
         }
 
 
@@ -508,6 +568,10 @@ class CodexWorker(WorkerAdapter):
         else:
             command.append("--dangerously-bypass-approvals-and-sandbox")
         command += _codex_mcp_disable_args()
+        if request.get("model"):
+            command += ["--model", request["model"]]
+        if request.get("effort"):
+            command += ["-c", f'model_reasoning_effort="{request["effort"]}"']
         if request.get("continue_session") and request.get("conversation_id"):
             command += ["resume", request["conversation_id"]]
         command.append(prompt_value)
@@ -623,6 +687,7 @@ class CodexWorker(WorkerAdapter):
             "duration_seconds": None,
             "num_turns": None,
             "usage": usage,
+            "models": None,
         }
 
 

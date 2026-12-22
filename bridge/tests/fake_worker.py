@@ -18,6 +18,8 @@ Config keys (all optional):
     new_conversation_id custom conversation/session/thread ID for fresh sessions
     progressive         true to write a stderr line every 0.2 s while alive
     stderr_bytes        extra bytes written to stderr before answering
+    stderr_text         text written to stderr before answering
+    model_usage         for claude: the modelUsage object of the result
     tree_dir            directory where this process ("worker"), a child and a detached grandchild record PIDs
     record_path         file where the received command line, cwd and environment are recorded
     recursive_probe     dict instructing this process to spawn a child bridge inside its tree and record refusal
@@ -89,6 +91,10 @@ def parse_codex_argv(argv):
             config_overrides.append(argv[i + 1])
             flags += ["-c", argv[i + 1]]
             argv_order.append("-c")
+            i += 2
+        elif arg == "--model" and i + 1 < len(argv):
+            flags += ["--model", argv[i + 1]]
+            argv_order.append("--model")
             i += 2
         elif arg.startswith("-"):
             flags.append(arg)
@@ -261,6 +267,9 @@ def build_claude_output(config, conversation, response):
             "output_tokens": u.get("output_tokens"),
             "output_tokens_details": {"thinking_tokens": u.get("thinking_tokens")},
         }
+    if "model_usage" in config:
+        payload["modelUsage"] = config["model_usage"]
+        return json.dumps(payload).encode("ascii")      # escaped: a key may hold a lone surrogate
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
@@ -413,6 +422,10 @@ def main():
         line = b"x" * 99 + b"\n"
         sys.stderr.buffer.write(line * (int(config["stderr_bytes"]) // 100))
         sys.stderr.buffer.write(b"last stderr line\n")
+        sys.stderr.flush()
+
+    if config.get("stderr_text"):
+        sys.stderr.buffer.write(config["stderr_text"].encode("utf-8"))
         sys.stderr.flush()
 
     worker_status = config.get("worker_status", "SUCCESS")

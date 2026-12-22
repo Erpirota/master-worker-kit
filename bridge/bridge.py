@@ -10,6 +10,7 @@ Usage:
     python bridge.py --worker claude --plan "Plan architecture"
     python bridge.py --worker codex --dir "C:\\path\\to\\project" --check "pytest -q" "Add tests"
     python bridge.py --worker claude --prompt-transport file "Very long task"
+    python bridge.py --worker claude --model opus --effort high "Hard task"
     python bridge.py --poll <job_id> [--wait 60]
     python bridge.py --cancel <job_id>
     python bridge.py --jobs [--state RUNNING] [--dir <path>] [--limit 20]
@@ -73,6 +74,9 @@ def main(argv=None) -> int:
     parser.add_argument("--parent-job", type=str, default="", help="Telemetry parent job ID (32 hex characters)")
     parser.add_argument("--check", action="append", default=None, metavar="COMMAND",
                         help="Verification command run by the bridge after execute (repeatable, up to 10)")
+    parser.add_argument("--model", type=str, default="", help="Model for the Worker CLI (default: the CLI decides)")
+    parser.add_argument("--effort", type=str, default="",
+                        help="Reasoning effort for the Worker CLI, one lowercase word (default: the CLI decides)")
     args = parser.parse_args(argv)
 
     bridge = bridgecore.Bridge()
@@ -109,14 +113,16 @@ def main(argv=None) -> int:
             if args.check:
                 raise BridgeError("--check cannot be used with --plan")
             view = bridge.plan(args.worker, raw_task, args.dir, args.continue_session, args.conversation,
-                               args.timeout if args.timeout is not None else 300)
+                               args.timeout if args.timeout is not None else 300,
+                               model=args.model, effort=args.effort)
             print(bridgecore.format_plan(view))
         else:
             started = bridge.execute(args.worker, raw_task, args.dir, args.continue_session, args.conversation,
                                      args.sandbox, args.timeout if args.timeout is not None else 900,
                                      args.prompt_transport, purpose=args.purpose, milestone=args.milestone,
                                      round_number=args.round, task_class=args.task_class,
-                                     parent_job_id=args.parent_job, checks=args.check)
+                                     parent_job_id=args.parent_job, checks=args.check,
+                                     model=args.model, effort=args.effort)
             print(bridgecore.format_started(started))
             if args.no_wait:
                 return 0

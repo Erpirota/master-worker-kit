@@ -54,7 +54,9 @@ def worker_execute(
     round: Optional[int] = None,
     task_class: str = "",
     parent_job_id: str = "",
-    checks: Optional[List[str]] = None
+    checks: Optional[List[str]] = None,
+    model: str = "",
+    effort: str = ""
 ) -> str:
     """Starts a development, coding, or testing task on the chosen Worker CLI and returns AT ONCE.
 
@@ -90,6 +92,10 @@ def worker_execute(
         checks: Optional list of up to 10 non-interactive verification commands (at most 1000 characters
             each; no cmd.exe or unquoted shell operators, .ps1/.py must call the interpreter, incompatible with use_sandbox=True)
             that the runner executes itself after a SUCCEEDED Worker turn within a shared 600s budget.
+        model: Optional model name, passed to the Worker CLI as it is. Empty: the CLI decides. Pass model and
+            effort only when the user asked for them or their instructions name them: they change the cost.
+            A resumed session does not inherit them from the earlier job: repeat them for a rework.
+        effort: Optional reasoning effort, one lowercase word (e.g. low, medium, high). Empty: the CLI decides.
 
     Returns:
         The job_id of the started job, or an [ERROR] line if the job could not be started.
@@ -99,7 +105,7 @@ def worker_execute(
         return bridgecore.format_started(bridge.execute(
             worker, task, working_dir, continue_session, conversation_id, use_sandbox, timeout_seconds,
             prompt_transport, purpose=purpose, milestone=milestone, round_number=round, task_class=task_class,
-            parent_job_id=parent_job_id, checks=checks))
+            parent_job_id=parent_job_id, checks=checks, model=model, effort=effort))
     except BridgeError as error:
         return _error(error)
 
@@ -190,7 +196,9 @@ async def worker_plan(
     working_dir: str = "",
     continue_session: bool = False,
     conversation_id: str = "",
-    timeout_seconds: int = 300
+    timeout_seconds: int = 300,
+    model: str = "",
+    effort: str = ""
 ) -> str:
     """Asks the chosen Worker to analyze a codebase and formulate a detailed execution plan without modifying files.
 
@@ -217,11 +225,15 @@ async def worker_plan(
         continue_session: Set to True to refine an existing planning conversation of this Worker in working_dir.
         conversation_id: Optional explicit conversation/session/thread ID to resume.
         timeout_seconds: Timeout for plan generation in seconds (default 300 / 5 minutes).
+        model: Optional model name, as in worker_execute. The worker_execute that continues this session
+            does not inherit model or effort: repeat them there.
+        effort: Optional reasoning effort, as in worker_execute.
 
     Returns:
         Structured plan from the Worker with conversation_id and filesystem integrity verification.
     """
-    call = functools.partial(bridge.plan, worker, task, working_dir, continue_session, conversation_id, timeout_seconds)
+    call = functools.partial(bridge.plan, worker, task, working_dir, continue_session, conversation_id, timeout_seconds,
+                             model=model, effort=effort)
     try:
         _check_project_dir(working_dir)
         # In a worker thread that outlives a cancelled request: once the turn has started, the

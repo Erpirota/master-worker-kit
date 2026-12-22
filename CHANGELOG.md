@@ -12,6 +12,8 @@ Fixed a bug in 1.0.0 where a runner that was killed at the moment it started the
 
 After every execution job, the bridge now checks the project folder itself and reports which files were really created, modified or deleted while the job ran, alongside the Worker's own claim. Git-ignored changes and any branch or commit movement are shown separately, and hidden control characters or line breaks in file names and claims are made visible. The job ledger also records the number of non-ignored files changed by each execution job.
 
+You can now choose the model and the reasoning effort of a job or a plan (`model` and `effort`, or `--model` and `--effort` from a terminal). The report shows what was requested next to the models the CLI says it used, which only Claude reports, and Claude's warning when it does not know the effort. Without them the CLI decides, as before.
+
 ## 1.0.0 - 2026-12-19
 
 First release.

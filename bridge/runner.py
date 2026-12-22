@@ -148,6 +148,10 @@ def load_request(job_dir: str) -> dict:
         )
     except checks.CheckConfigError as error:
         raise RequestError(f"request.json: {error}") from error
+    try:
+        request["model"], request["effort"] = workers.check_model_options(raw.get("model"), raw.get("effort"))
+    except workers.BridgeError as error:
+        raise RequestError(f"request.json: {error}") from error
     return request
 
 
@@ -258,6 +262,7 @@ class Runner:
         self.prompt_info = {"prompt_transport": None, "prompt_chars": None}
         self.heartbeat_seq = 0
         self.final_heartbeat_written = False
+        self.effort_warning = None
 
     # ---- persistence -------------------------------------------------------------------
 
@@ -277,6 +282,14 @@ class Runner:
         except OSError as error:
             # A missed beat must not end the job; the next one is due in a few seconds.
             log.warning("heartbeat %s not written: %s", self.heartbeat_seq, error)
+
+    def _model_block(self, parsed: dict) -> Optional[dict]:
+        """What was requested next to what the CLI reported: never a claim that the request was honoured."""
+        request = self.request or {}
+        model, effort, reported = request.get("model"), request.get("effort"), parsed.get("models") or None
+        if not (model or effort or reported):
+            return None
+        return {"requested": model, "effort": effort, "reported": reported, "warning": self.effort_warning}
 
     def _build_result_payload(self, state: str, reason: str, *, exit_code=None, parsed=None,
                               worker_status=None, duration=0.0, tree_empty=None, leftover=0,
@@ -324,6 +337,7 @@ class Runner:
             "telemetry": telem,
             "changes": changes,
             "checks": checks_result,
+            "model": self._model_block(parsed),
         }
         return conversation_id, exit_info, payload
 
@@ -495,7 +509,7 @@ class Runner:
         # stdout/stderr go straight to files: nothing is buffered in this process.
         self.log_files = [open(self.paths["stdout"], "wb"), open(self.paths["stderr"], "wb")]
         self.job = winjob.create_job()
-        worker_env = workers.clean_worker_env()
+        worker_env = adapter.adjust_env(workers.clean_worker_env(), request)
         worker_env[workers.ACTIVE_JOB_ENV] = self.job_id
         try:
             self.process = winjob.launch_in_job(self.job, command, cwd=request["working_dir"],
@@ -549,6 +563,10 @@ class Runner:
         if self.started:
             self.write_heartbeat(False)
             self.final_heartbeat_written = True
+
+        if request["effort"]:
+            warning = adapter.effort_warning(self.paths["stderr"])
+            self.effort_warning = checks.encodable(warning) if warning else None
 
         parsed = None
         stdout_bytes = file_size(self.paths["stdout"])
