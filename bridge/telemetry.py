@@ -73,6 +73,8 @@ LEDGER_KEYS = (
     "stderr_bytes",
     "prompt_transport",
     "files_changed",
+    "checks_passed",
+    "checks_total",
 )
 
 _PARENT_JOB_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
@@ -271,6 +273,22 @@ def ledger_entry(request: Any, status: Any, result: Any) -> dict:
                     and isinstance(ig, int) and not isinstance(ig, bool) and ig >= 0):
                 files_changed = c + m + d
 
+    checks_obj = res.get("checks") if isinstance(res.get("checks"), dict) else None
+    checks_passed: Optional[int] = None
+    checks_total: Optional[int] = None
+    if checks_obj is not None and checks_obj.get("skipped") is None:
+        items = checks_obj.get("items")
+        valid = [it for it in items if isinstance(it, dict)] if isinstance(items, list) else []
+        outcomes = [it.get("outcome") for it in valid]
+        any_ran = any(it.get("outcome") in ("passed", "failed", "timed_out", "output_limit")
+                      or (it.get("outcome") == "not_run" and it.get("log")) for it in valid)
+        cp, ct = checks_obj.get("passed"), checks_obj.get("total")
+        if (any_ran and "cancelled" not in outcomes
+                and isinstance(cp, int) and not isinstance(cp, bool) and cp >= 0
+                and isinstance(ct, int) and not isinstance(ct, bool) and ct > 0):
+            checks_passed = cp
+            checks_total = ct
+
     entry = {
         "schema": SCHEMA,
         "recorded_at": now_iso(),
@@ -307,6 +325,8 @@ def ledger_entry(request: Any, status: Any, result: Any) -> dict:
         "stderr_bytes": stderr_bytes,
         "prompt_transport": prompt_transport,
         "files_changed": files_changed,
+        "checks_passed": checks_passed,
+        "checks_total": checks_total,
     }
     return entry
 
@@ -411,10 +431,18 @@ def summarize(entries: List[dict]) -> Dict[str, dict]:
     summary = {}
     for worker, rows in by_worker.items():
         rounds = [r["round"] for r in rows if type(r.get("round")) is int]
+        checked = [
+            (r["checks_passed"], r["checks_total"])
+            for r in rows
+            if type(r.get("checks_passed")) is int
+            and type(r.get("checks_total")) is int
+            and r["checks_total"] > 0
+        ]
         summary[worker] = {
             "jobs": len(rows),
             "success": sum(r.get("state") == "SUCCEEDED" and r.get("worker_status") == "SUCCESS" for r in rows),
             "with_round": len(rounds), "rework": sum(value > 0 for value in rounds),
+            "with_checks": len(checked), "checks_all_passed": sum(cp == ct for cp, ct in checked),
             "avg_duration_s": average(rows, "turn_duration_s"), "avg_tokens": average(rows, "total_tokens"),
         }
     return summary

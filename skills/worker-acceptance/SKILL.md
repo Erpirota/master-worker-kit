@@ -11,8 +11,8 @@ A WORKER RESULT is a claim. Acceptance is based on evidence the Master collects 
 
 1. **Parse the claim**: status, files changed, test counts, open decisions. A missing or malformed block means nothing is verified yet. The bridge envelope `Status` mirrors the Worker's `Status:` line; `NOT_DECLARED` means the turn ended without a result block, often half-way: send it back to the same session to finish; a `Transport` line means the Worker's CLI itself reported an error, so check the work was not cut short.
    **If `State` is `TIMED_OUT`, `CANCELLED`, `CRASHED` or `WORKER_FAILED`**, files may be half-written: only plans are rolled back, never an execute. Look at `git status` and `git diff --stat` first, then choose: resume the session to finish, or undo the partial edits. Undo only what this job changed; if the tree was not clean before, ask the user.
-2. **Scope check**: compare what actually changed (`git status` / `git diff --stat`, or a recent-files listing when there is no repo) with the claimed files and with the brief's scope. Unexpected files, removed tests, or touched out-of-scope paths are findings.
-3. **Re-run verification yourself**: the acceptance commands from the brief, with quiet flags. Compare the result and the test count with the claim and with the pre-delegation baseline.
+2. **Check scope.** Compare the bridge's Observed Changes with the brief and the Worker's claim. Check Git status and the diff or inspect files directly for gaps in the scan. Unexpected files, removed tests, or touched out-of-scope paths are findings.
+3. **Verify each criterion.** Run the brief's commands and compare results with the baseline and claim. A bridge check can replace an identical rerun only if the Master chose that exact command, the output shows the expected test count, the diff confirms no test, test configuration or underlying script was weakened, and the check covers the criterion. Green checks alone never mean APPROVE.
 4. **Read the diff, not the files**: check each acceptance criterion, then test quality and the red flags in `references/red-flags.md`. For a large or risky diff use the built-in `/code-review`; for auth, input handling or secrets also `/security-review`. Do not re-implement those reviews here.
 5. **Architecture drift**: if the Master fixed boundaries, interfaces or dependencies, confirm they held (`architecture-review`, post-implementation part).
 6. **Fill the criteria matrix** and decide.
@@ -21,7 +21,7 @@ A WORKER RESULT is a claim. Acceptance is based on evidence the Master collects 
 
 | Verdict | When | Next action |
 |---|---|---|
-| APPROVE | Every criterion has evidence from the Master's own run; no red flag | Report to the user |
+| APPROVE | The Master verified every criterion under step 3 and found no red flags | Report to the user |
 | REWORK | A fixable gap: failing or missing criterion, weak tests, scope violation | Feedback on the same session, see `references/rework-feedback.md` |
 | BLOCKED | External dependency, permission or resource missing | Report to the user with what is needed |
 | NEEDS_MASTER_DECISION | An architectural or requirement choice is open | Decide (ask the user only for business choices), then re-delegate |
@@ -41,4 +41,4 @@ Findings: <only what matters>
 
 ## Context discipline
 
-Quiet test flags, `--stat` before any full diff, targeted reads of changed hunks only, and no second run of a check that already passed.
+Quiet test flags, `--stat` before any full diff, targeted reads of changed hunks only, and reuse results only under step 3.

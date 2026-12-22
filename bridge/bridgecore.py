@@ -37,6 +37,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Iterator, List, Optional
 
+import checks as checks_mod
 import evidence
 import jobstore
 import runner
@@ -711,10 +712,13 @@ class Bridge:
 
     def _create_job(self, kind: str, worker_name: str, worker_exe: str, cwd: str, prompt: str,
                     resume_id: Optional[str], timeout_seconds, use_sandbox: bool,
-                    prompt_transport: str, metadata: Optional[dict] = None) -> dict:
+                    prompt_transport: str, metadata: Optional[dict] = None,
+                    checks_list: Optional[List[str]] = None) -> dict:
         extra = {"kind": kind, "worker_pre_args": list(self.worker_pre_args)}
         if metadata is not None:
             extra["metadata"] = metadata
+        if checks_list:
+            extra["checks"] = list(checks_list)
         if self.heartbeat_interval_s is not None:
             extra["heartbeat_interval_s"] = self.heartbeat_interval_s
         try:
@@ -751,7 +755,8 @@ class Bridge:
     def execute(self, worker: str, task: str, working_dir: str = "", continue_session: bool = False,
                 conversation_id: str = "", use_sandbox: bool = False, timeout_seconds=900,
                 prompt_transport: str = "auto", purpose: str = "", milestone: str = "",
-                round_number: Optional[int] = None, task_class: str = "", parent_job_id: str = "") -> dict:
+                round_number: Optional[int] = None, task_class: str = "", parent_job_id: str = "",
+                checks: Optional[List[str]] = None) -> dict:
         """Creates the job, starts its runner and returns without waiting for the Worker."""
         self.ensure_started()
         adapter = workers.get_worker(worker)
@@ -774,16 +779,24 @@ class Bridge:
             raise BridgeError(str(error)) from error
         self._refuse_recursive_delegation()
         cwd = self._resolve_cwd(working_dir)
+        try:
+            validated_checks = checks_mod.validate_checks(
+                checks, working_dir=cwd, use_sandbox=use_sandbox, kind="execute"
+            )
+        except checks_mod.CheckConfigError as error:
+            raise BridgeError(str(error)) from error
         resume_id = self._resolve_session(adapter.name, cwd, continue_session, conversation_id, "session")
         worker_exe = self._worker_executable(adapter)
         prompt = (WORKER_CONTINUE_PROMPT if resume_id else WORKER_EXECUTE_PROMPT) + task
         self._refuse_unsettled_plan(cwd)
         created = self._create_job("execute", adapter.name, worker_exe, cwd, prompt, resume_id, timeout_seconds,
-                                   use_sandbox, prompt_transport, metadata=metadata)
+                                   use_sandbox, prompt_transport, metadata=metadata,
+                                   checks_list=validated_checks)
         runner_info = self._start_runner(created["job_id"], created["job_dir"])
         return {"job_id": created["job_id"], "job_dir": created["job_dir"], "worker": adapter.name,
                 "state": RUNNING, "working_dir": cwd, "conversation_id": resume_id,
-                "timeout_seconds": timeout_seconds, "runner": runner_info, "metadata": metadata}
+                "timeout_seconds": timeout_seconds, "runner": runner_info, "metadata": metadata,
+                "checks": validated_checks}
 
     # ---- poll / cancel / list / cleanup ------------------------------------------------
 
@@ -806,6 +819,26 @@ class Bridge:
         request = optional(self.store.get_request) or {}
         heartbeat = optional(self.store.get_heartbeat)
         result = optional(self.store.get_result) if terminal else None
+        phase = status.get("phase")
+        worker_finished = None
+        if not terminal and isinstance(phase, str) and phase.startswith("checks "):
+            provisional = optional(self.store.get_result)
+            if isinstance(provisional, dict):
+                w_state = provisional.get("state") or SUCCEEDED
+                w_status = provisional.get("worker_status")
+                cur_cmd = None
+                parts = phase[len("checks "):].split("/", 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    idx = int(parts[0]) - 1
+                    chk_items = (_checks_block(provisional) or {}).get("items") or []
+                    if 0 <= idx < len(chk_items) and isinstance(chk_items[idx], dict):
+                        cur_cmd = chk_items[idx].get("command")
+                worker_finished = {
+                    "state": w_state,
+                    "worker_status": w_status,
+                    "status": w_status or "NOT_DECLARED",
+                    "current_command": cur_cmd,
+                }
         rollback = None
         if terminal:
             if request.get("kind") == "plan":
@@ -824,10 +857,13 @@ class Bridge:
         exit_info = status.get("exit") if isinstance(status.get("exit"), dict) else None
         telemetry_block = result.get("telemetry") if result else None
         changes_block = result.get("changes") if result else None
+        checks_block = _checks_block(result)
+        if result and "checks" in result:
+            result = dict(result, checks=checks_block)
         return {
             "job_id": job_id, "job_dir": job_dir, "kind": request.get("kind"),
             "worker": request.get("worker") or status.get("worker"),
-            "state": status.get("state"), "phase": status.get("phase"),
+            "state": status.get("state"), "phase": phase,
             "liveness": report["liveness"], "liveness_detail": report["detail"],
             "working_dir": request.get("working_dir") or status.get("working_dir"),
             "conversation_id": status.get("conversation_id"),
@@ -842,6 +878,8 @@ class Bridge:
             "plan_unsettled": self._plan_unsettled(job_dir),
             "telemetry": telemetry_block if isinstance(telemetry_block, dict) else None,
             "changes": changes_block if isinstance(changes_block, dict) else None,
+            "checks": checks_block, "checks_requested": bool(request.get("checks")),
+            "worker_finished": worker_finished,
             "metadata": request.get("metadata") if isinstance(request.get("metadata"), dict) else None,
         }
 
@@ -1346,19 +1384,41 @@ def _format_not_scanned_line(items: list, result_path: str) -> str:
     return f"- **Not scanned**: {body} (only this directory was checked)\n"
 
 
+def _checks_block(result: dict) -> Optional[dict]:
+    block = result.get("checks") if isinstance(result, dict) else None
+    if not isinstance(block, dict) or not isinstance(block.get("items"), list):
+        return None
+    items = block["items"]
+    if type(block.get("passed")) is not int or type(block.get("total")) is not int:
+        passed = sum(isinstance(it, dict) and it.get("outcome") == "passed" for it in items)
+        return dict(block, passed=passed, total=len(items))
+    return block
+
+
+def _did_checks_run(result: dict) -> bool:
+    chk = _checks_block(result)
+    if not isinstance(chk, dict) or chk.get("skipped") is not None:
+        return False
+    items = chk.get("items")
+    return isinstance(items, list) and any(
+        isinstance(it, dict) and (it.get("outcome") != "not_run" or it.get("log")) for it in items
+    )
+
+
 def _changes_lines(view: dict) -> str:
     result = view.get("result") or {}
     changes = result.get("changes") if isinstance(result.get("changes"), dict) else None
     result_path = os.path.join(view["job_dir"], "result.json") if view.get("job_dir") else "result.json"
     claim = _extract_files_claim(result.get("response") or "")
     claim_display = f'"{claim}"' if claim is not None else "(no Files changed line)"
+    before_note = "; list of changed files was taken before the checks ran" if _did_checks_run(result) else ""
 
     if changes is None or changes.get("available") is not True:
         reason = _escape_inline(str(changes.get("reason") or "not recorded")) if changes else "not recorded"
         inc = ("; possibly incomplete (Worker process tree was not confirmed empty)"
                if (changes and changes.get("incomplete")) else "")
-        lines = (f"- **Observed Changes** (by the Worker or anyone else): unavailable ({reason}){inc} | "
-                 f"Worker claim: {claim_display}\n")
+        lines = (f"- **Observed Changes** (by the Worker or anyone else{before_note}): "
+                 f"unavailable ({reason}){inc} | Worker claim: {claim_display}\n")
         if changes is not None:
             if changes.get("unreadable"):
                 lines += _format_aux_list("Unreadable (left out of comparison)",
@@ -1376,11 +1436,11 @@ def _changes_lines(view: dict) -> str:
            if changes.get("incomplete") else "")
 
     if c_cnt == 0 and m_cnt == 0 and d_cnt == 0 and (ig_cnt or 0) == 0:
-        lines = (f"- **Observed Changes** (by the Worker or anyone else): "
+        lines = (f"- **Observed Changes** (by the Worker or anyone else{before_note}): "
                  f"no file changed in the scanned folders{inc} | Worker claim: {claim_display}\n")
     else:
         ig_label = "ignored: could not be separated" if ig_cnt is None else f"{ig_cnt} ignored"
-        lines = (f"- **Observed Changes** (by the Worker or anyone else): "
+        lines = (f"- **Observed Changes** (by the Worker or anyone else{before_note}): "
                  f"{c_cnt} created, {m_cnt} modified, {d_cnt} deleted, {ig_label}{inc} | "
                  f"Worker claim: {claim_display}\n")
         lines += _format_change_list("Created", changes.get("created") or [], c_cnt, result_path)
@@ -1425,21 +1485,102 @@ def _changes_lines(view: dict) -> str:
     return lines
 
 
+def _checks_summary_lines(result: dict) -> str:
+    chk = _checks_block(result)
+    if not isinstance(chk, dict):
+        return ""
+    items = chk.get("items") if isinstance(chk.get("items"), list) else []
+    passed = chk.get("passed", 0)
+    total = chk.get("total", len(items))
+    skipped = chk.get("skipped")
+    complete = bool(chk.get("complete"))
+    dur = _duration(chk.get("duration_s"))
+
+    if skipped is not None:
+        return f"- **Checks run by the bridge**: skipped ({_escape_inline(str(skipped))})\n"
+    if not _did_checks_run(result):
+        return f"- **Checks run by the bridge**: not completed (interrupted before any check started; 0/{total} passed)\n"
+
+    if not complete:
+        lines = f"- **Checks run by the bridge**: {passed}/{total} passed (not completed; {dur})\n"
+    elif passed == total:
+        lines = f"- **Checks run by the bridge**: {passed}/{total} passed ({dur})\n"
+    else:
+        lines = f"- **Checks run by the bridge**: {passed}/{total} passed ({total - passed} did not pass; {dur})\n"
+
+    for idx, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            continue
+        outcome = _escape_inline(str(item.get("outcome") or "not_run"))
+        ec = item.get("exit_code")
+        ec_part = f"exit code {ec}" if ec is not None else "no exit code"
+        d_part = _duration(item.get("duration_s"))
+        det = f", {_escape_inline(str(item['detail']))}" if item.get("detail") else ""
+        cmd = _escape_inline(str(item.get("command") or ""))
+        lines += f"  - [{idx}/{total}] **{outcome}** ({ec_part}, {d_part}{det}) — {cmd}\n"
+    return lines
+
+
+def _checks_output_section(result: dict) -> str:
+    if not _did_checks_run(result):
+        return ""
+    chk = result["checks"]
+    items = chk.get("items") if isinstance(chk.get("items"), list) else []
+    blocks = []
+    for idx, item in enumerate(items, start=1):
+        if not isinstance(item, dict) or (item.get("outcome") == "not_run" and not item.get("log")):
+            continue
+        outcome = _escape_inline(str(item.get("outcome") or ""))
+        cmd = _escape_inline(str(item.get("command") or ""))
+        log_p = _escape_inline(str(item.get("log") or "none"))
+        header = f"  [{idx}/{len(items)}] {outcome} (log: {log_p}) — {cmd}"
+        tail = item.get("tail") if isinstance(item.get("tail"), list) else []
+        if tail:
+            indented = "\n".join("    " + _escape_inline(str(line)) for line in tail)
+        elif item.get("detail"):
+            indented = "    (" + _escape_inline(str(item["detail"])) + ")"
+        else:
+            indented = "    (no output)"
+        blocks.append(header + "\n" + indented)
+    if not blocks:
+        return ""
+    return "\n\n#### Check Output (last lines):\n" + "\n".join(blocks)
+
+
 def format_job(view: dict) -> str:
     """A job for the Master: progress while it runs, the Worker's answer once it has ended."""
     if view["state"] == RUNNING:
+        phase = view.get("phase")
+        is_checking = isinstance(phase, str) and phase.startswith("checks ")
         beat = view.get("heartbeat")
         text = (f"### [WORKER JOB RUNNING]\n{_common_lines(view)}"
-                f"- **Phase**: {view.get('phase')} ({view.get('liveness')}"
+                f"- **Phase**: {phase} ({view.get('liveness')}"
                 + (f": {view['liveness_detail']}" if view.get("liveness_detail") else "") + ")\n")
+        if is_checking:
+            wf = view.get("worker_finished") or {}
+            w_state = wf.get("state") or SUCCEEDED
+            w_status = wf.get("status") or "NOT_DECLARED"
+            cur_cmd = wf.get("current_command")
+            cmd_part = f": {_escape_inline(str(cur_cmd))}" if cur_cmd else ""
+            text += (f"- **Worker Turn**: finished (State: {w_state}, Status: {w_status}); "
+                     f"running {phase}{cmd_part}\n")
         if beat:
-            text += (f"- **Heartbeat**: #{beat.get('seq')} {beat.get('age_s')}s ago, elapsed "
-                     f"{beat.get('elapsed_s')}s of {view.get('timeout_seconds')}s, stdout {beat.get('stdout_bytes')} B, "
-                     f"stderr {beat.get('stderr_bytes')} B, worker alive: {beat.get('worker_alive')}\n")
+            if is_checking:
+                text += (f"- **Heartbeat**: #{beat.get('seq')} {beat.get('age_s')}s ago, elapsed "
+                         f"{beat.get('elapsed_s')}s, stdout {beat.get('stdout_bytes')} B, "
+                         f"stderr {beat.get('stderr_bytes')} B, worker alive: {beat.get('worker_alive')}\n")
+            else:
+                text += (f"- **Heartbeat**: #{beat.get('seq')} {beat.get('age_s')}s ago, elapsed "
+                         f"{beat.get('elapsed_s')}s of {view.get('timeout_seconds')}s, stdout {beat.get('stdout_bytes')} B, "
+                         f"stderr {beat.get('stderr_bytes')} B, worker alive: {beat.get('worker_alive')}\n")
         else:
             text += "- **Heartbeat**: none yet\n"
         if view.get("cancel_requested"):
-            if view.get("phase") == "finalizing":
+            if is_checking:
+                text += "- **Cancel**: requested; stopping remaining checks while keeping the Worker's result\n"
+            elif phase == "finalizing" and view.get("checks_requested"):
+                text += "- **Cancel**: the Worker's result is kept and the checks will not run\n"
+            elif phase == "finalizing":
                 text += "- **Cancel**: requested after the Worker ended; the job keeps its own final state\n"
             else:
                 text += "- **Cancel**: requested, waiting for the runner\n"
@@ -1461,6 +1602,8 @@ def format_job(view: dict) -> str:
         text += f"- **Filesystem Integrity**: {_integrity(view)[0]}\n"
     elif view.get("kind") == "execute" or isinstance(result.get("changes"), dict):
         text += _changes_lines(view)
+        text += _checks_summary_lines(result)
+    text += _checks_output_section(result)
     text += f"\n#### Worker Response:\n{result.get('response') or '(none)'}"
     if result.get("stderr_tail"):
         text += "\n\n#### Stderr (last lines):\n" + "\n".join(result["stderr_tail"])
@@ -1537,9 +1680,16 @@ def format_started(started: dict) -> str:
 
 def format_cancel(outcome: dict) -> str:
     view = outcome["job"]
+    phase = view.get("phase")
     if not outcome["accepted"]:
         head = f"### [WORKER CANCEL NOT NEEDED]\nThe job had already ended ({view['state']}).\n"
-    elif view.get("phase") == "finalizing" or view.get("state") != RUNNING:
+    elif isinstance(phase, str) and phase.startswith("checks "):
+        head = ("### [WORKER CHECKS CANCEL REQUESTED]\n"
+                "Only the verification checks stop; the Worker has already finished and its result is kept.\n")
+    elif phase == "finalizing" and view.get("checks_requested"):
+        head = ("### [WORKER CHECKS CANCEL REQUESTED]\n"
+                "The Worker's result is kept and the checks will not run.\n")
+    elif phase == "finalizing" or view.get("state") != RUNNING:
         head = ("### [WORKER CANCEL LATE]\n"
                 "The Worker has already ended and the runner is finalizing; "
                 "the job keeps its own final state.\n")
@@ -1581,18 +1731,20 @@ def format_cleanup(report: dict) -> str:
 
 
 def format_stats(stats: dict) -> str:
-    """Compares Workers on what the ledger recorded. The outcomes are the Workers' own claims."""
+    """Compares Workers on what the ledger recorded. Worker outcomes are claims; checks come from the bridge."""
     if not stats:
         return "- Worker statistics: none yet\n"
 
     def share(part, whole):
         return f"{100 * part / whole:.0f}% ({part}/{whole})" if whole else "n/a"
 
-    text = "- Worker statistics (execute jobs; SUCCESS is the Worker's claim, not a verified result):\n"
+    text = ("- Worker statistics (execute jobs; SUCCESS is the Worker's claim, "
+            "checks all passed comes from the bridge, not from the Worker):\n")
     for name, row in sorted(stats.items()):
         tokens = f"{row['avg_tokens']:,.0f}" if row["avg_tokens"] is not None else "n/a"
         text += (f"  - **{name}**: {row['jobs']} jobs | claimed SUCCESS {share(row['success'], row['jobs'])} | "
                  f"rework rounds {share(row['rework'], row['with_round'])} | "
+                 f"checks all passed {share(row.get('checks_all_passed', 0), row.get('with_checks', 0))} | "
                  f"average {_duration(row['avg_duration_s'])}, {tokens} tokens\n")
     return text
 

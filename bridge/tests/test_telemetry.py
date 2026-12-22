@@ -629,6 +629,7 @@ class SummaryTests(unittest.TestCase):
             row("codex", state="TIMED_OUT", worker_status=None, round=None),
             dict(row("codex"), kind="plan"), {"kind": "execute", "worker": None}])
         self.assertEqual(got, {"codex": {"jobs": 3, "success": 2, "with_round": 2, "rework": 1,
+                                         "with_checks": 0, "checks_all_passed": 0,
                                          "avg_duration_s": 15.0, "avg_tokens": 100.0}})
         self.assertEqual(telemetry.summarize([]), {})
 

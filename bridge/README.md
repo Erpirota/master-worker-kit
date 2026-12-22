@@ -47,7 +47,7 @@ Worker CLI (`agy.exe` | `claude.exe` | `codex.exe`)
 | Tool | Purpose | Notes |
 |---|---|---|
 | `worker_plan` | Synchronous read-only architectural analysis and planning. | Required: `worker` (`"antigravity"` \| `"claude"` \| `"codex"`), `task` and an absolute `working_dir`. Protected by `DirectorySnapshot` rollback. Stores `conversation_id` for `continue_session=True`. |
-| `worker_execute` | Asynchronous task execution (code, tests, build, up to 3 self-repair attempts). | Required: `worker`, `task` and an absolute `working_dir`. Returns `job_id` immediately. Supports `continue_session`, `conversation_id`, `use_sandbox` (`codex` only, refused for the others), `timeout_seconds` (default 900), `prompt_transport` (`"auto"` \| `"argv"` \| `"file"`), and telemetry metadata. |
+| `worker_execute` | Asynchronous task execution (code, tests, build, up to 3 self-repair attempts). | Required: `worker`, `task` and an absolute `working_dir`. Returns `job_id` immediately. Supports `continue_session`, `conversation_id`, `use_sandbox` (`codex` only, refused for the others), `timeout_seconds` (default 900), `prompt_transport` (`"auto"` \| `"argv"` \| `"file"`), optional `checks` (see below), and telemetry metadata. |
 | `worker_poll` | Returns state, heartbeat progress, and terminal `WORKER RESULT`. | `wait_seconds` supports long-polling (0 to 300s). Repeat until `State` is no longer `RUNNING`. |
 | `worker_cancel` | Requests cancellation of a `RUNNING` job. | Runner terminates the entire Worker Job Object tree and state becomes `CANCELLED`. If the Worker has already ended and the runner is finalizing, the job keeps its own final state. |
 | `worker_jobs` | Lists persistent jobs, newest first. | Optional filters: `state`, `working_dir`, `limit` (default 10, max 200). |
@@ -55,6 +55,35 @@ Worker CLI (`agy.exe` | `claude.exe` | `codex.exe`)
 | `worker_status` | Checks every Worker CLI concurrently (`--version`), job store counts, per-Worker statistics, recovery summary, and cached sessions. | Reports `ONLINE` if at least one Worker CLI works. |
 
 ---
+
+### Verification checks
+
+Use `worker_execute(..., checks=["python -m pytest -q", "npm test"])` or repeat `--check "COMMAND"` on the CLI.
+Supply up to 10 non-interactive commands of at most 1,000 characters each. Checks are incompatible with `use_sandbox=True`.
+They run with your full rights in `working_dir` after the change scan. Only use commands you trust.
+
+Windows splits each command into arguments. Line breaks and unquoted shell operators at word starts are rejected. Quote literal operators.
+Pass the program or batch file directly. Calling cmd.exe is refused.
+Bare names resolve on absolute PATH entries outside the project, excluding project junctions and aliases. Give an explicit path for local tools.
+Run .exe and .com directly and name the interpreter for .py and .ps1 files.
+The bridge runs .cmd and .bat through the system cmd.exe with AutoRun disabled.
+Use a drive-letter working directory. For scripts found by bare name the bridge sets
+`NoDefaultCurrentDirectoryInExePath=1` so helper lookup skips the current directory.
+Paths cannot contain `%` or `^`. Paths without spaces or tabs also exclude other whitespace and `&|<>(),;=`.
+Arguments allow letters, digits, spaces and `_-./\:=@,+~*`. Quote arguments containing spaces.
+
+After `SUCCEEDED` with an empty Worker process tree, checks run sequentially in separate Windows Job Objects.
+They share 600 seconds and each log has a 50 MiB limit. The directory stays busy and heartbeats continue.
+Cancellation during the final scan prevents checks from starting. Cancellation during checks stops the current process tree and remaining checks. The Worker answer, State, Status and Worker Status stay intact.
+The waiting CLI exits with 1 if requested checks fail, are skipped or remain incomplete.
+
+Without checks, `result.json` has `"checks": null`. Otherwise the block contains `complete`, `skipped` (reason or null),
+`passed`, `total`, `duration_s` and `items`. Each item records `command`, `outcome`, `exit_code`, `duration_s`,
+`log`, `tail` and `detail`. Outcomes are `passed`, `failed`, `not_started` (launch error), `output_limit`,
+`timed_out`, `cancelled` or `not_run`. The runner saves progress before and after each command. An interrupted command retains
+`not_run` with its log path and a start note. Cancelled checks leave `complete` false.
+Check Output appears before Worker Response. Treat everything after Worker Response as Worker content.
+The ledger stores `checks_passed` and `checks_total` (null when none started or any was cancelled). `--stats` reports the share of checked jobs where all passed.
 
 ## Job Store & Lifecycle
 
@@ -102,6 +131,7 @@ The MCP server holds no in-memory job state. On startup and on every `worker_pol
 - `server.py` — MCP server (`master-worker`) exposing `worker_*` tools.
 - `bridgecore.py` — Core job orchestration, session map, `DirectorySnapshot`, prompts, and formatting.
 - `workers.py` — `AntigravityWorker`, `ClaudeWorker`, `CodexWorker` adapters and environment sanitizer.
+- `checks.py` — Validates commands, runs checks and captures output.
 - `runner.py` — Independent per-job runner process.
 - `evidence.py` — Observed filesystem (`os.scandir` + `os.lstat`) and read-only Git change evidence for `execute` jobs.
 - `bootstrap.py` — Short-lived intermediate launcher isolating runner parent PIDs.

@@ -28,6 +28,7 @@ Manual survival test: see tests/make_manual_job.py.
 """
 
 import argparse
+import copy
 import logging
 import os
 import re
@@ -37,6 +38,7 @@ import time
 from typing import Optional
 
 import bootstrap
+import checks
 import evidence
 import telemetry
 import winjob
@@ -137,6 +139,15 @@ def load_request(job_dir: str) -> dict:
     # The session is resolved by the bridge; the runner never invents or looks up an id.
     if request["continue_session"] and not request["conversation_id"]:
         raise RequestError("request.json: continue_session is true but conversation_id is missing")
+    try:
+        request["checks"] = checks.validate_checks(
+            raw.get("checks"),
+            working_dir=request["working_dir"],
+            use_sandbox=request["use_sandbox"],
+            kind=request["kind"],
+        )
+    except checks.CheckConfigError as error:
+        raise RequestError(f"request.json: {error}") from error
     return request
 
 
@@ -269,17 +280,21 @@ class Runner:
 
     def _build_result_payload(self, state: str, reason: str, *, exit_code=None, parsed=None,
                               worker_status=None, duration=0.0, tree_empty=None, leftover=0,
-                              detail=None, changes=None) -> tuple:
-        parsed = parsed or {}
+                              detail=None, changes=None, checks_result=None) -> tuple:
+        parsed = checks.make_encodable(parsed or {})
         requested = self.request["conversation_id"] if self.request else None
+        if isinstance(requested, str):
+            requested = checks.encodable(requested)
         resumed = bool(self.request and self.request["continue_session"])
         worker_name = self.request["worker"] if self.request else self.status.get("worker")
+        if isinstance(worker_name, str):
+            worker_name = checks.encodable(worker_name)
         conversation_id = parsed.get("conversation_id") or requested
         response = parsed.get("response") or ""
-        exit_info = {"reason": reason, "worker_exit_code": exit_code, "tree_empty": tree_empty,
-                     "leftover_processes": leftover}
+        exit_info = {"reason": checks.encodable(str(reason)), "worker_exit_code": exit_code,
+                     "tree_empty": tree_empty, "leftover_processes": leftover}
         if detail:
-            exit_info["detail"] = detail
+            exit_info["detail"] = checks.encodable(str(detail))
         try:
             telem = telemetry.build_telemetry(
                 parsed,
@@ -308,6 +323,7 @@ class Runner:
             "stderr_tail": read_tail_lines(self.paths["stderr"]) if state != SUCCEEDED else [],
             "telemetry": telem,
             "changes": changes,
+            "checks": checks_result,
         }
         return conversation_id, exit_info, payload
 
@@ -318,14 +334,21 @@ class Runner:
 
     def finish(self, state: str, reason: str, *, exit_code=None, parsed=None, worker_status=None,
                duration=0.0, tree_empty=None, leftover=0, detail=None, changes=_UNSET,
-               provisional_written: bool = False) -> int:
+               checks_result=_UNSET, provisional_written: bool = False) -> int:
         """result.json first, then the terminal status.json: a terminal status implies a result."""
         if changes is _UNSET:
             is_execute = self.request is None or self.request.get("kind", "execute") == "execute"
             changes = _safe_unavailable(reason or "not_scanned", tree_empty) if is_execute else None
+        if checks_result is _UNSET:
+            req_checks = (self.request or {}).get("checks") or []
+            checks_result = (
+                checks.initial_checks_block(req_checks, skipped=f"Worker job ended as {state}")
+                if req_checks else None
+            )
         conversation_id, exit_info, payload = self._build_result_payload(
             state, reason, exit_code=exit_code, parsed=parsed, worker_status=worker_status,
-            duration=duration, tree_empty=tree_empty, leftover=leftover, detail=detail, changes=changes,
+            duration=duration, tree_empty=tree_empty, leftover=leftover, detail=detail,
+            changes=changes, checks_result=checks_result,
         )
         try:
             write_json_atomic(self.paths["result"], payload)
@@ -531,7 +554,7 @@ class Runner:
         stdout_bytes = file_size(self.paths["stdout"])
         if 0 < stdout_bytes <= MAX_STDOUT_PARSE_BYTES:
             with open(self.paths["stdout"], "r", encoding="utf-8", errors="replace") as f:
-                parsed = adapter.parse_output(f.read())
+                parsed = checks.make_encodable(adapter.parse_output(f.read()))
         elif stdout_bytes:
             log.error("stdout.log is %s bytes: too large to parse as a result", stdout_bytes)
 
@@ -545,10 +568,19 @@ class Runner:
         if not is_execute:
             return self.finish(state, reason, exit_code=exit_code, parsed=parsed,
                                worker_status=worker_status, duration=duration,
-                               tree_empty=tree_empty, leftover=leftover, changes=None)
+                               tree_empty=tree_empty, leftover=leftover, changes=None,
+                               checks_result=None)
+
+        req_checks = request.get("checks") or []
+        skip_reason = None
+        if state != SUCCEEDED:
+            skip_reason = f"Worker job ended as {state}"
+        elif tree_empty is not True:
+            skip_reason = "Worker process tree was not confirmed empty"
+        checks_block = checks.initial_checks_block(req_checks, skipped=skip_reason)
 
         # Crash safety: persist a complete result before the second scan so jobstore recovery
-        # adopts the Worker's outcome if the runner dies while scanning.
+        # adopts the Worker's outcome if the runner dies while scanning or running checks.
         provisional = _safe_unavailable(
             "interrupted", tree_empty,
             not_scanned=baseline_scan.not_scanned if baseline_scan is not None else (),
@@ -558,7 +590,8 @@ class Runner:
         try:
             self._write_result(state, reason, exit_code=exit_code, parsed=parsed,
                                worker_status=worker_status, duration=duration,
-                               tree_empty=tree_empty, leftover=leftover, changes=provisional)
+                               tree_empty=tree_empty, leftover=leftover, changes=provisional,
+                               checks_result=checks_block)
             provisional_written = True
         except Exception as error:
             log.warning("provisional result.json write failed: %s", error)
@@ -595,9 +628,43 @@ class Runner:
                     unreadable=baseline_scan.unreadable,
                 )
 
+        if req_checks and skip_reason is None:
+            def persist_checks(updated_block: dict) -> None:
+                nonlocal provisional_written, checks_block
+                # run_checks mutates the same items while preparing the next update.
+                checks_block = copy.deepcopy(updated_block)
+                try:
+                    self._write_result(
+                        state, reason, exit_code=exit_code, parsed=parsed,
+                        worker_status=worker_status, duration=duration,
+                        tree_empty=tree_empty, leftover=leftover,
+                        changes=final_changes, checks_result=updated_block,
+                    )
+                    provisional_written = True
+                except Exception as write_error:
+                    log.warning("checks progress result.json write failed: %s", write_error)
+
+            # Persist final_changes before check 1 starts so a mid-check crash never loses it.
+            persist_checks(checks_block)
+            try:
+                checks_block = checks.run_checks(
+                    req_checks,
+                    working_dir=request["working_dir"],
+                    job_dir=self.job_dir,
+                    job_id=self.job_id,
+                    cancel_path=self.paths["cancel"],
+                    heartbeat_interval_s=request["heartbeat_interval_s"],
+                    on_phase=lambda ph: self.update_status(phase=ph),
+                    on_heartbeat=lambda: self.write_heartbeat(False),
+                    on_progress=persist_checks,
+                )
+            except Exception as error:
+                log.warning("checks execution error: %s", error)
+
         return self.finish(state, reason, exit_code=exit_code, parsed=parsed,
                            worker_status=worker_status, duration=duration,
                            tree_empty=tree_empty, leftover=leftover, changes=final_changes,
+                           checks_result=checks_block,
                            provisional_written=provisional_written)
 
 

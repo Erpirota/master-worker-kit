@@ -3,6 +3,9 @@
 Any of these blocks APPROVE until explained or fixed.
 
 ## Report vs reality
+- A passing check relies on a test or script the Worker changed.
+- The Worker committed or switched branches without being asked.
+- An ignored file such as `.env` changed.
 - Claimed test count differs from the Master's run.
 - Files changed that the report does not list, or listed files that did not change.
 - "Tests: PASS" with no test files added for new behavior.

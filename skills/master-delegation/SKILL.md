@@ -44,6 +44,8 @@ Never split by file or by step (create file → add function → write test → 
 
 The Worker does not share the Master's context. A brief must stand alone: goal, relevant paths, decisions already taken, scope in/out, constraints, acceptance criteria with their commands, verification to run, and the return format. Template: `references/task-brief.md`.
 
+List acceptance commands in the brief and pass them as `checks` to `worker_execute`, one non-interactive command per entry. Never pass commands that modify files.
+
 Before sending, note the baseline (current test result, `git status` if a repo) so acceptance can compare.
 
 ## Sessions

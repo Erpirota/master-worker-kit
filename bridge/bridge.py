@@ -8,7 +8,7 @@ Usage:
     python bridge.py --worker codex --no-wait "Task description"     (starts the job, prints job id)
     python bridge.py --worker antigravity -c "Continue with feedback"
     python bridge.py --worker claude --plan "Plan architecture"
-    python bridge.py --worker codex --dir "C:\\path\\to\\project" "Add tests"
+    python bridge.py --worker codex --dir "C:\\path\\to\\project" --check "pytest -q" "Add tests"
     python bridge.py --worker claude --prompt-transport file "Very long task"
     python bridge.py --poll <job_id> [--wait 60]
     python bridge.py --cancel <job_id>
@@ -71,6 +71,8 @@ def main(argv=None) -> int:
     parser.add_argument("--round", type=int, default=None, help="Telemetry round number (0=first, 1=rework)")
     parser.add_argument("--task-class", type=str, default="", help="Telemetry task class")
     parser.add_argument("--parent-job", type=str, default="", help="Telemetry parent job ID (32 hex characters)")
+    parser.add_argument("--check", action="append", default=None, metavar="COMMAND",
+                        help="Verification command run by the bridge after execute (repeatable, up to 10)")
     args = parser.parse_args(argv)
 
     bridge = bridgecore.Bridge()
@@ -104,6 +106,8 @@ def main(argv=None) -> int:
         workers.get_worker(args.worker)
         print(f"[Master -> Worker {args.worker}] Task: {raw_task}\n" + "-" * 60)
         if args.plan:
+            if args.check:
+                raise BridgeError("--check cannot be used with --plan")
             view = bridge.plan(args.worker, raw_task, args.dir, args.continue_session, args.conversation,
                                args.timeout if args.timeout is not None else 300)
             print(bridgecore.format_plan(view))
@@ -112,7 +116,7 @@ def main(argv=None) -> int:
                                      args.sandbox, args.timeout if args.timeout is not None else 900,
                                      args.prompt_transport, purpose=args.purpose, milestone=args.milestone,
                                      round_number=args.round, task_class=args.task_class,
-                                     parent_job_id=args.parent_job)
+                                     parent_job_id=args.parent_job, checks=args.check)
             print(bridgecore.format_started(started))
             if args.no_wait:
                 return 0
@@ -123,7 +127,17 @@ def main(argv=None) -> int:
                       f"Use --poll or --cancel with that id.")
                 return 130
             print(bridgecore.format_job(view))
-        return 0 if bridgecore.bridge_status(view) == "SUCCESS" else 1
+        ok = bridgecore.bridge_status(view) == "SUCCESS"
+        if not args.plan and args.check:
+            chk = (view.get("result") or {}).get("checks")
+            ok = ok and bool(
+                isinstance(chk, dict)
+                and chk.get("complete") is True
+                and chk.get("skipped") is None
+                and chk.get("total", 0) > 0
+                and chk.get("passed") == chk.get("total")
+            )
+        return 0 if ok else 1
     except BridgeError as error:
         print(f"[ERROR]: {error}")
         return 1

@@ -12,7 +12,7 @@ Default Worker: antigravity   <!-- antigravity | claude | codex -->
 ## Loop
 1. **Analyse**: requirements, constraints, architecture. Use `requirements-analysis` if the request is vague, `architecture-review` for structural changes, `project-planning` if it needs several milestones.
 2. **`worker_plan`**: read-only analysis. Review the plan, then complete the task brief.
-3. **`worker_execute`** with `continue_session=True` on the same Worker. It returns a `job_id` at once.
+3. **`worker_execute`** with `continue_session=True` on the same Worker. Pass read-only, non-interactive acceptance commands as `checks`. It returns a `job_id` at once.
 4. **`worker_poll(job_id, wait_seconds<=300)`** until the job ends.
 5. **Verify independently**: approve, or send rework to the same Worker and session.
 

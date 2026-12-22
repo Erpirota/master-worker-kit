@@ -1,5 +1,7 @@
 # Worker task brief — template
 
+List acceptance commands in the brief and pass them as `checks` to `worker_execute`, one non-interactive command per entry. Never pass commands that modify files.
+
 Pass this as the `task` argument. Keep it as short as completeness allows.
 
 ```text

@@ -17,7 +17,7 @@ The server holds no job state in memory: a restart loses nothing (see bridgecore
 import functools
 import os
 import time
-from typing import Optional
+from typing import List, Optional
 
 import anyio
 from mcp.server.mcpserver import MCPServer
@@ -53,7 +53,8 @@ def worker_execute(
     milestone: str = "",
     round: Optional[int] = None,
     task_class: str = "",
-    parent_job_id: str = ""
+    parent_job_id: str = "",
+    checks: Optional[List[str]] = None
 ) -> str:
     """Starts a development, coding, or testing task on the chosen Worker CLI and returns AT ONCE.
 
@@ -86,6 +87,9 @@ def worker_execute(
         round: Optional round/attempt number (e.g. 0 = first attempt, 1 = first rework).
         task_class: Optional categorization for the task (at most 64 characters).
         parent_job_id: Optional 32-character hex ID of the job a rework derives from.
+        checks: Optional list of up to 10 non-interactive verification commands (at most 1000 characters
+            each; no cmd.exe or unquoted shell operators, .ps1/.py must call the interpreter, incompatible with use_sandbox=True)
+            that the runner executes itself after a SUCCEEDED Worker turn within a shared 600s budget.
 
     Returns:
         The job_id of the started job, or an [ERROR] line if the job could not be started.
@@ -95,7 +99,7 @@ def worker_execute(
         return bridgecore.format_started(bridge.execute(
             worker, task, working_dir, continue_session, conversation_id, use_sandbox, timeout_seconds,
             prompt_transport, purpose=purpose, milestone=milestone, round_number=round, task_class=task_class,
-            parent_job_id=parent_job_id))
+            parent_job_id=parent_job_id, checks=checks))
     except BridgeError as error:
         return _error(error)
 
@@ -114,9 +118,10 @@ async def worker_poll(job_id: str, wait_seconds: float = 0) -> str:
             answering. 0 answers immediately.
 
     Returns:
-        While RUNNING: phase and heartbeat. Once ended: worker, status, conversation_id, timestamps,
-        telemetry metrics, exit reason, the file changes observed by the bridge next to the Worker's
-        own claim (for execute jobs), and the Worker's response.
+        While RUNNING: phase (including verification check progress) and heartbeat. Once ended: worker,
+        status, conversation_id, timestamps, telemetry metrics, exit reason, the file changes and
+        verification check results observed by the bridge next to the Worker's own claim (for execute
+        jobs), and the Worker's response.
     """
     try:
         deadline = time.monotonic() + bridgecore.check_wait_seconds(wait_seconds)
@@ -133,8 +138,9 @@ async def worker_poll(job_id: str, wait_seconds: float = 0) -> str:
 @app.tool()
 def worker_cancel(job_id: str) -> str:
     """Asks a RUNNING Worker job to stop. The job's runner ends the whole Worker process tree and the
-    job becomes CANCELLED; poll it to confirm. If the Worker has already ended and the runner is
-    finalizing, the job keeps its own final state.
+    job becomes CANCELLED; poll it to confirm. If the Worker has already ended and verification checks
+    are running, only the remaining checks stop. During finalizing the Worker's result is kept
+    and requested checks will not run. The job keeps its own final state.
 
     Args:
         job_id: The id returned by worker_execute.

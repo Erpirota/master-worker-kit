@@ -44,6 +44,7 @@ flowchart LR
 `worker_execute` starts the Worker's CLI **with permission prompts turned off**, because nobody is there to answer them. The Worker can edit files and run commands in your account without asking.
 
 - Use it only on projects you trust, under version control, with a clean working tree.
+- `checks` run with your full rights too, and they execute files the Worker just wrote.
 - `use_sandbox=True` works with Codex only: its sandbox blocks writes outside the project, except in the temporary folder. The bridge refuses the option for the others instead of giving false protection. Claude Code has no sandbox on native Windows, and in our tests Antigravity's did not stop writes outside the project.
 - `worker_plan` is for analysis. Claude gets read-only tools and Codex a read-only sandbox. For every Worker, files changed in the working directory are restored after the turn. Changes outside that directory, in `.git`, behind links, or in caches and build output, are not.
 - **Do not edit the project while a plan is running.** The bridge cannot tell your changes from the Worker's and reverts both. The reverted versions are kept in the job folder, and the result says where.
@@ -131,6 +132,10 @@ After every `worker_execute` job, `worker_poll` reports which files in the worki
 To run two jobs at once, give each its own `git worktree`: the bridge allows one job per directory, subdirectories included.
 
 `worker_status` also compares the Workers on your own past jobs: claimed success, rework rounds, average time and tokens. From a terminal: `python bridge/bridge.py --stats`.
+
+Pass `checks=["python -m pytest -q"]` to `worker_execute` or repeat `--check` on the CLI.
+After a successful turn the bridge runs up to ten commands and reports their exit codes and last output lines.
+Check failures leave the Worker status unchanged.
 
 ### Large projects
 
