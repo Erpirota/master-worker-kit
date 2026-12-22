@@ -347,7 +347,22 @@ class ErrorHandlingTests(WinJobTestCase):
             self.assertIn("CreateProcessW failed", str(ctx.exception))
         self.assertLessEqual(handle_count() - before, 2)
 
-    def test_assign_failure_kills_the_suspended_process(self):
+    def test_process_is_in_the_job_before_it_starts(self):
+        """An owner that dies between creation and resume must not leave a suspended process."""
+        owner = (f"import os, sys; sys.path.insert(0, {os.path.dirname(CHILD)!r} + '/..'); import winjob\n"
+                 "# the first call after CreateProcessW, before launch_in_job gets the process\n"
+                 "winjob._creation_time_of = lambda handle: ("
+                 "print(winjob._k32.GetProcessId(winjob.w.HANDLE(handle)), flush=True), os._exit(0))\n"
+                 "winjob.launch_in_job(winjob.create_job(), [sys.executable, '-c', 'import time; time.sleep(60)'])")
+        done = subprocess.run([PY, "-c", owner], capture_output=True, text=True, timeout=30)
+        pid = int(done.stdout)
+        try:
+            self.assertTrue(wait_for(lambda: not winjob.is_pid_alive(pid), 5), "a suspended process was left behind")
+        finally:
+            if winjob.is_pid_alive(pid):
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+
+    def test_closed_job_launches_nothing(self):
         job = self.job()
         job.close()
         marker = os.path.join(self.tmp, "marker.txt")
@@ -355,7 +370,7 @@ class ErrorHandlingTests(WinJobTestCase):
         with self.assertRaises(ValueError):
             winjob.launch_in_job(job, [PY, CHILD, "marker", marker])
         time.sleep(1.5)
-        self.assertFalse(os.path.exists(marker), "process ran although it was never assigned to a job")
+        self.assertFalse(os.path.exists(marker), "process ran although its job was closed")
         self.assertLessEqual(handle_count() - before, 2)
 
     def test_repeated_cycles_do_not_leak_handles(self):

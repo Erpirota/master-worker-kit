@@ -2,14 +2,14 @@
 Windows process-tree control for Worker jobs.
 
 A Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE owns a process and every descendant it
-creates. The process is created suspended, assigned to the job and only then resumed, so it
-cannot spawn anything outside the job. Terminating the job (or losing its last handle, e.g.
-when the owner crashes) ends the whole tree.
+creates. The process is created suspended inside the job and only then resumed, so it cannot
+spawn anything outside the job, and an owner that dies in between leaves nothing behind.
+Terminating the job (or losing its last handle, e.g. when the owner crashes) ends the whole tree.
 
 Public API:
     create_job() -> Job
     launch_suspended(args, ...) -> Process
-    launch_in_job(job, args, ...) -> Process      (suspended -> assign -> resume)
+    launch_in_job(job, args, ...) -> Process      (suspended in the job -> resume)
     is_pid_alive(pid, creation_time=None) -> bool
     is_pid_in_job(pid, job=None) -> bool
     process_creation_time(pid) -> int | None
@@ -47,6 +47,7 @@ _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 _CREATE_NO_WINDOW = 0x08000000
 _STARTF_USESTDHANDLES = 0x00000100
 _PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+_PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
 
 # Access rights
 _PROCESS_TERMINATE = 0x0001
@@ -378,12 +379,13 @@ def _inheritable_std_handle(target, write: bool):
 
 
 def launch_suspended(args: Sequence[str], *, cwd: Optional[str] = None, env=None,
-                     stdin=None, stdout=None, stderr=None) -> Process:
+                     stdin=None, stdout=None, stderr=None, job: Optional[Job] = None) -> Process:
     """Creates a process with CREATE_SUSPENDED and no window; nothing runs until Process.resume().
 
     args: program and arguments as a list of strings (never a shell command line).
     stdin/stdout/stderr: a file object or file descriptor, or None for the NUL device.
     The child inherits only those three handles.
+    job: the Job Object the process belongs to from its creation, or None.
     """
     if isinstance(args, (str, bytes)) or not isinstance(args, (list, tuple)):
         raise TypeError("args must be a list of strings, not a command line")
@@ -398,6 +400,7 @@ def launch_suspended(args: Sequence[str], *, cwd: Optional[str] = None, env=None
     if cwd is not None and not os.path.isdir(cwd):
         raise OSError(0, f"working directory not found: {cwd}", None, 267)
 
+    job_handle = job.handle if job is not None else None
     std_handles = []
     attribute_list = None
     attribute_list_ready = False
@@ -407,17 +410,23 @@ def launch_suspended(args: Sequence[str], *, cwd: Optional[str] = None, env=None
             std_handles.append(_inheritable_std_handle(target, write))
 
         size = _SIZE_T(0)
-        _InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+        count = 1 if job_handle is None else 2
+        _InitializeProcThreadAttributeList(None, count, 0, ctypes.byref(size))
         if ctypes.get_last_error() != _ERROR_INSUFFICIENT_BUFFER or not size.value:
             raise _win_error("InitializeProcThreadAttributeList(size)")
         attribute_list = (ctypes.c_byte * size.value)()
-        if not _InitializeProcThreadAttributeList(attribute_list, 1, 0, ctypes.byref(size)):
+        if not _InitializeProcThreadAttributeList(attribute_list, count, 0, ctypes.byref(size)):
             raise _win_error("InitializeProcThreadAttributeList")
         attribute_list_ready = True
         handle_array = (w.HANDLE * len(std_handles))(*std_handles)
         if not _UpdateProcThreadAttribute(attribute_list, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handle_array,
                                           ctypes.sizeof(handle_array), None, None):
             raise _win_error("UpdateProcThreadAttribute")
+        if job_handle is not None:
+            job_array = (w.HANDLE * 1)(job_handle)
+            if not _UpdateProcThreadAttribute(attribute_list, 0, _PROC_THREAD_ATTRIBUTE_JOB_LIST, job_array,
+                                              ctypes.sizeof(job_array), None, None):
+                raise _win_error("UpdateProcThreadAttribute(job)")
 
         startup = _STARTUPINFOEXW()
         startup.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
@@ -440,10 +449,9 @@ def launch_suspended(args: Sequence[str], *, cwd: Optional[str] = None, env=None
 
 
 def launch_in_job(job: Job, args: Sequence[str], **kwargs) -> Process:
-    """Create suspended -> assign to the job -> resume. On any failure the process is killed and closed."""
-    process = launch_suspended(args, **kwargs)
+    """Create suspended inside the job -> resume. On any failure the process is killed and closed."""
+    process = launch_suspended(args, job=job, **kwargs)
     try:
-        job.assign(process)
         process.resume()
     except BaseException:
         try:
