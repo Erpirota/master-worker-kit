@@ -29,14 +29,15 @@ import msvcrt
 import os
 import re
 import shutil
-import stat
 import subprocess
 import threading
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from typing import Iterator, List, Optional
 
+import evidence
 import jobstore
 import runner
 import telemetry
@@ -88,7 +89,7 @@ OPERATIONAL RULES FOR THE WORKER:
 
 WORKER RESULT
 Status: SUCCESS | FAILED | BLOCKED | NEEDS_MASTER_DECISION
-Files changed: <N> (<relative paths>)
+Files changed: <N> (<files changed in this turn, relative to the working directory>)
 Tests: <X/Y PASS | N/A>
 Build: <PASS | FAIL | N/A>
 Errors: <N>
@@ -110,7 +111,7 @@ TASK ASSIGNED BY THE MASTER:
 WORKER_CONTINUE_PROMPT = """[ROLE: WORKER - CONTINUATION / REVISION]
 Continue executing the task in the current session according to the Master's instructions.
 You are the Worker for this turn even if your global instructions (CLAUDE.md, AGENTS.md, GEMINI.md) say you are the Master: do the work yourself and never delegate it to another agent CLI or through a worker_* or antigravity_* tool.
-Maintain the autonomous execution and self-repair loop (up to 3 attempts), and conclude with the compact WORKER RESULT format.
+Maintain the autonomous execution and self-repair loop (up to 3 attempts), and conclude with the compact WORKER RESULT format (the Files changed line lists the files changed in this turn, relative to the working directory).
 Write the summary in the language of the task.
 
 MASTER DIRECTIVE:
@@ -186,13 +187,7 @@ def snapshot_limit_mb() -> float:
     return value
 
 
-def _is_dir_link(path: str) -> bool:
-    """Symbolic link or junction. os.walk does not follow the former but does follow the latter."""
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISLNK(info.st_mode) or info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+_is_dir_link = evidence.is_dir_link
 
 
 class DirectorySnapshot:
@@ -201,9 +196,7 @@ class DirectorySnapshot:
     still possible after the process that took the snapshot is gone."""
 
     # Never copied and never rolled back: caches and dependencies, whatever the project.
-    IGNORED_DIRS = frozenset({
-        ".git", "__pycache__", ".venv", "node_modules", ".gradle", ".next", ".nuxt", ".svelte-kit", ".turbo",
-        ".parcel-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox"})
+    IGNORED_DIRS = evidence.IGNORED_DIRS
     # Usually build output, but some projects keep sources here: skipped only when git ignores the
     # directory or a marker file proves that a tool generated it.
     BUILD_DIRS = frozenset({"build", "dist", "out", "bin", "obj", "target", "venv", "env", "coverage"})
@@ -830,6 +823,7 @@ class Bridge:
         runner_info = status.get("runner") if isinstance(status.get("runner"), dict) else {}
         exit_info = status.get("exit") if isinstance(status.get("exit"), dict) else None
         telemetry_block = result.get("telemetry") if result else None
+        changes_block = result.get("changes") if result else None
         return {
             "job_id": job_id, "job_dir": job_dir, "kind": request.get("kind"),
             "worker": request.get("worker") or status.get("worker"),
@@ -847,6 +841,7 @@ class Bridge:
             "runner_in_job": bool(runner_info.get("in_job")), "rollback": rollback,
             "plan_unsettled": self._plan_unsettled(job_dir),
             "telemetry": telemetry_block if isinstance(telemetry_block, dict) else None,
+            "changes": changes_block if isinstance(changes_block, dict) else None,
             "metadata": request.get("metadata") if isinstance(request.get("metadata"), dict) else None,
         }
 
@@ -1275,6 +1270,161 @@ def _telemetry_lines(view: dict) -> str:
     return text
 
 
+MAX_POLL_PATHS = 40
+MAX_CLAIM_CHARS = 300
+_VISIBLE_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+_FILES_CLAIM_RE = re.compile(r"\A[>*#-]* *\*{0,2}(Files changed\*{0,2}\s*:.*)\Z", re.IGNORECASE | re.DOTALL)
+
+
+def _escape_inline(value: str) -> str:
+    """Escapes every line break (ASCII and Unicode) and control character so Worker-controlled
+    paths or claims stay on one line and make hidden characters visible."""
+    out = []
+    for ch in value:
+        if ch in _VISIBLE_ESCAPES:
+            out.append(_VISIBLE_ESCAPES[ch])
+            continue
+        code = ord(ch)
+        cat = unicodedata.category(ch)
+        if code < 32 or 0x7F <= code <= 0x9F or cat in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+            if code < 0x80:
+                out.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _extract_files_claim(response: str) -> Optional[str]:
+    """Last 'Files changed:' line from the Worker's response, visibly escaped and cut at 300 chars."""
+    if not isinstance(response, str) or not response:
+        return None
+    found = None
+    for raw_line in re.split(r"\r\n|\n", response):
+        trimmed = raw_line.strip(" ")
+        match = _FILES_CLAIM_RE.match(trimmed)
+        if match:
+            found = match.group(1).strip(" ")
+    if found is None:
+        return None
+    escaped = _escape_inline(found)
+    if len(escaped) > MAX_CLAIM_CHARS:
+        escaped = escaped[:MAX_CLAIM_CHARS - 3] + "..."
+    return escaped
+
+
+def _format_change_list(label: str, paths: list, total_count: int, result_path: str) -> str:
+    if total_count <= 0:
+        return ""
+    shown = [_escape_inline(str(p)) for p in paths[:MAX_POLL_PATHS]]
+    line = f"  - **{label}** ({total_count}): " + ", ".join(shown)
+    if total_count > len(shown):
+        more = total_count - len(shown)
+        line += f" (+{more} more; see `{_escape_inline(result_path)}`)"
+    return line + "\n"
+
+
+def _format_aux_list(label: str, items: list, result_path: str) -> str:
+    shown = [_escape_inline(str(p)) for p in items[:MAX_POLL_PATHS]]
+    line = f"- **{label}**: " + ", ".join(shown)
+    if len(items) > len(shown):
+        line += f" (+{len(items) - len(shown)} more; see `{_escape_inline(result_path)}`)"
+    return line + "\n"
+
+
+def _format_not_scanned_line(items: list, result_path: str) -> str:
+    if items:
+        shown = [_escape_inline(str(p)) for p in items[:MAX_POLL_PATHS]]
+        body = ", ".join(shown)
+        if len(items) > len(shown):
+            body += f" (+{len(items) - len(shown)} more; see `{_escape_inline(result_path)}`)"
+    else:
+        body = "none"
+    return f"- **Not scanned**: {body} (only this directory was checked)\n"
+
+
+def _changes_lines(view: dict) -> str:
+    result = view.get("result") or {}
+    changes = result.get("changes") if isinstance(result.get("changes"), dict) else None
+    result_path = os.path.join(view["job_dir"], "result.json") if view.get("job_dir") else "result.json"
+    claim = _extract_files_claim(result.get("response") or "")
+    claim_display = f'"{claim}"' if claim is not None else "(no Files changed line)"
+
+    if changes is None or changes.get("available") is not True:
+        reason = _escape_inline(str(changes.get("reason") or "not recorded")) if changes else "not recorded"
+        inc = ("; possibly incomplete (Worker process tree was not confirmed empty)"
+               if (changes and changes.get("incomplete")) else "")
+        lines = (f"- **Observed Changes** (by the Worker or anyone else): unavailable ({reason}){inc} | "
+                 f"Worker claim: {claim_display}\n")
+        if changes is not None:
+            if changes.get("unreadable"):
+                lines += _format_aux_list("Unreadable (left out of comparison)",
+                                          changes["unreadable"], result_path)
+            if changes.get("not_scanned"):
+                lines += _format_aux_list("Not scanned", changes["not_scanned"], result_path)
+        return lines
+
+    counts = changes.get("counts") if isinstance(changes.get("counts"), dict) else {}
+    c_cnt = counts.get("created", 0)
+    m_cnt = counts.get("modified", 0)
+    d_cnt = counts.get("deleted", 0)
+    ig_cnt = counts.get("ignored")
+    inc = ("; possibly incomplete (Worker process tree was not confirmed empty)"
+           if changes.get("incomplete") else "")
+
+    if c_cnt == 0 and m_cnt == 0 and d_cnt == 0 and (ig_cnt or 0) == 0:
+        lines = (f"- **Observed Changes** (by the Worker or anyone else): "
+                 f"no file changed in the scanned folders{inc} | Worker claim: {claim_display}\n")
+    else:
+        ig_label = "ignored: could not be separated" if ig_cnt is None else f"{ig_cnt} ignored"
+        lines = (f"- **Observed Changes** (by the Worker or anyone else): "
+                 f"{c_cnt} created, {m_cnt} modified, {d_cnt} deleted, {ig_label}{inc} | "
+                 f"Worker claim: {claim_display}\n")
+        lines += _format_change_list("Created", changes.get("created") or [], c_cnt, result_path)
+        lines += _format_change_list("Modified", changes.get("modified") or [], m_cnt, result_path)
+        lines += _format_change_list("Deleted", changes.get("deleted") or [], d_cnt, result_path)
+        if ig_cnt is None:
+            lines += ("  - **Ignored**: ignored files could not be separated; "
+                      "changed paths remain in the lists above\n")
+        elif ig_cnt > 0:
+            lines += _format_change_list("Ignored", changes.get("ignored") or [], ig_cnt, result_path)
+
+    if changes.get("unreadable"):
+        lines += _format_aux_list("Unreadable (left out of comparison)",
+                                  changes["unreadable"], result_path)
+
+    git_info = changes.get("git") if isinstance(changes.get("git"), dict) else None
+    if git_info is not None:
+        repo = git_info.get("repository", "same")
+        hb, ha = git_info.get("head_before"), git_info.get("head_after")
+        bb, ba = git_info.get("branch_before"), git_info.get("branch_after")
+        if repo == "created":
+            lines += "- **Git**: a Git repository was created during the job\n"
+        elif repo == "removed":
+            lines += "- **Git**: the Git repository was removed during the job\n"
+        elif repo == "different":
+            lines += "- **Git**: the Git repository changed to a different repository during the job\n"
+        elif repo != "same":
+            lines += f"- **Git**: repository {_escape_inline(str(repo))}\n"
+        elif hb != ha or bb != ba:
+            b_before = _escape_inline(str(bb)) if bb else ("(detached)" if hb else "(unborn)")
+            b_after = _escape_inline(str(ba)) if ba else ("(detached)" if ha else "(unborn)")
+            h_before = _escape_inline(str(hb)[:12]) if hb else "none"
+            h_after = _escape_inline(str(ha)[:12]) if ha else "none"
+            branch_part = f"branch {b_before} -> {b_after}" if bb != ba else f"branch {b_after}"
+            head_part = f"HEAD {h_before} -> {h_after}" if hb != ha else f"HEAD {h_after}"
+            ca = git_info.get("commits_ahead")
+            commits_part = (f"HEAD is {ca} commit(s) ahead of where it was"
+                            if ca is not None else "old HEAD is not an ancestor of new HEAD")
+            lines += f"- **Git**: {branch_part} | {head_part} | {commits_part}\n"
+
+    lines += _format_not_scanned_line(changes.get("not_scanned") or [], result_path)
+    return lines
+
+
 def format_job(view: dict) -> str:
     """A job for the Master: progress while it runs, the Worker's answer once it has ended."""
     if view["state"] == RUNNING:
@@ -1289,7 +1439,10 @@ def format_job(view: dict) -> str:
         else:
             text += "- **Heartbeat**: none yet\n"
         if view.get("cancel_requested"):
-            text += "- **Cancel**: requested, waiting for the runner\n"
+            if view.get("phase") == "finalizing":
+                text += "- **Cancel**: requested after the Worker ended; the job keeps its own final state\n"
+            else:
+                text += "- **Cancel**: requested, waiting for the runner\n"
         if view.get("liveness") == "worker_orphaned":
             text += ("- **Orphan Warning**: the runner is gone but the worker process is still running; nothing can "
                      "stop it from here. The job stays RUNNING until that process ends.\n")
@@ -1306,6 +1459,8 @@ def format_job(view: dict) -> str:
             + f"{_exit_lines(view)}")
     if view.get("kind") == "plan":
         text += f"- **Filesystem Integrity**: {_integrity(view)[0]}\n"
+    elif view.get("kind") == "execute" or isinstance(result.get("changes"), dict):
+        text += _changes_lines(view)
     text += f"\n#### Worker Response:\n{result.get('response') or '(none)'}"
     if result.get("stderr_tail"):
         text += "\n\n#### Stderr (last lines):\n" + "\n".join(result["stderr_tail"])
@@ -1382,11 +1537,15 @@ def format_started(started: dict) -> str:
 
 def format_cancel(outcome: dict) -> str:
     view = outcome["job"]
-    if outcome["accepted"]:
+    if not outcome["accepted"]:
+        head = f"### [WORKER CANCEL NOT NEEDED]\nThe job had already ended ({view['state']}).\n"
+    elif view.get("phase") == "finalizing" or view.get("state") != RUNNING:
+        head = ("### [WORKER CANCEL LATE]\n"
+                "The Worker has already ended and the runner is finalizing; "
+                "the job keeps its own final state.\n")
+    else:
         head = ("### [WORKER CANCEL REQUESTED]\n"
                 "The request is persisted; the runner ends the Worker process tree and the job becomes CANCELLED.\n")
-    else:
-        head = f"### [WORKER CANCEL NOT NEEDED]\nThe job had already ended ({view['state']}).\n"
     return head + format_job(view)
 
 

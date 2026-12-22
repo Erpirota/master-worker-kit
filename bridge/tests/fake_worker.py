@@ -299,6 +299,29 @@ def build_codex_output(config, conversation, response, truncated=False):
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def run_fs_actions(actions):
+    """Optional filesystem and git mutations performed inside os.getcwd() during the turn."""
+    cwd = os.getcwd()
+    for action in actions:
+        op = action.get("op")
+        raw_path = action.get("path", "")
+        target = raw_path if os.path.isabs(raw_path) else os.path.join(cwd, *raw_path.split("/"))
+        if op == "write":
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8", newline="") as f:
+                f.write(action.get("content", ""))
+        elif op == "delete":
+            os.remove(target)
+        elif op == "mkdir":
+            os.makedirs(target, exist_ok=True)
+        elif op == "git":
+            subprocess.run(
+                ["git", "-c", "user.name=FakeWorker", "-c", "user.email=fake@example.com",
+                 "-c", "commit.gpgsign=false", *action["args"]],
+                cwd=cwd, check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+            )
+
+
 def main():
     argv = sys.argv[1:]
     if argv[:1] == ["--tree-node"]:
@@ -362,6 +385,13 @@ def main():
         record_pid(config["tree_dir"], "worker")
         spawn_node(config["tree_dir"], "child", 1)
 
+    if config.get("fs_actions"):
+        run_fs_actions(config["fs_actions"])
+
+    if config.get("ready_file"):
+        with open(config["ready_file"], "w", encoding="utf-8") as f:
+            f.write("ready")
+
     deadline = time.monotonic() + float(config.get("duration", 0))
     probe_done = False
     step = 0
@@ -387,9 +417,12 @@ def main():
 
     worker_status = config.get("worker_status", "SUCCESS")
     response = "Task completed.\nprompt_chars=%d prompt_sha256=%s\n" % (len(text), digest)
+    if config.get("extra_response"):
+        response += config["extra_response"] + "\n"
     if worker_status:
-        response += ("\nWORKER RESULT\nStatus: %s\nFiles changed: 0\nTests: N/A\nBuild: N/A\nErrors: 0\n\n"
-                     "Summary:\n- fake\n\nNeeds Master Decision: NO\n" % worker_status)
+        claim = config.get("files_changed_claim", "0")
+        response += ("\nWORKER RESULT\nStatus: %s\nFiles changed: %s\nTests: N/A\nBuild: N/A\nErrors: 0\n\n"
+                     "Summary:\n- fake\n\nNeeds Master Decision: NO\n" % (worker_status, claim))
     output = config.get("output", "valid")
     if output == "empty_response":
         response = ""

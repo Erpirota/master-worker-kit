@@ -197,6 +197,8 @@ class A2EndToEndRunnerTests(BaseTelemetryTestCase):
             "stdout_bytes",
             "stderr_bytes",
             "stderr_tail",
+            "telemetry",
+            "changes",
         )
         for key in core_keys:
             self.assertIn(key, result)

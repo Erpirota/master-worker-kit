@@ -115,7 +115,8 @@ async def worker_poll(job_id: str, wait_seconds: float = 0) -> str:
 
     Returns:
         While RUNNING: phase and heartbeat. Once ended: worker, status, conversation_id, timestamps,
-        telemetry metrics, exit reason and the Worker's response.
+        telemetry metrics, exit reason, the file changes observed by the bridge next to the Worker's
+        own claim (for execute jobs), and the Worker's response.
     """
     try:
         deadline = time.monotonic() + bridgecore.check_wait_seconds(wait_seconds)
@@ -132,7 +133,8 @@ async def worker_poll(job_id: str, wait_seconds: float = 0) -> str:
 @app.tool()
 def worker_cancel(job_id: str) -> str:
     """Asks a RUNNING Worker job to stop. The job's runner ends the whole Worker process tree and the
-    job becomes CANCELLED; poll it to confirm.
+    job becomes CANCELLED; poll it to confirm. If the Worker has already ended and the runner is
+    finalizing, the job keeps its own final state.
 
     Args:
         job_id: The id returned by worker_execute.

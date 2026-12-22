@@ -37,6 +37,7 @@ import time
 from typing import Optional
 
 import bootstrap
+import evidence
 import telemetry
 import winjob
 import workers
@@ -212,6 +213,23 @@ def file_size(path: str) -> int:
         return 0
 
 
+_UNSET = object()
+
+
+def _safe_unavailable(reason: str, tree_empty=None, *, not_scanned=(), unreadable=()) -> dict:
+    try:
+        return evidence.unavailable_changes(
+            reason, tree_empty=tree_empty, not_scanned=not_scanned, unreadable=unreadable
+        )
+    except Exception:
+        safe_reason = str(reason).encode("utf-8", "backslashreplace").decode("utf-8")
+        return {
+            "available": False, "reason": safe_reason, "incomplete": tree_empty is not True,
+            "created": [], "modified": [], "deleted": [], "ignored": [],
+            "counts": None, "git": None, "not_scanned": [], "unreadable": [],
+        }
+
+
 class Runner:
     def __init__(self, job_dir: str):
         self.job_dir = os.path.abspath(job_dir)
@@ -228,6 +246,7 @@ class Runner:
         self.started = None       # time.monotonic() at Worker launch
         self.prompt_info = {"prompt_transport": None, "prompt_chars": None}
         self.heartbeat_seq = 0
+        self.final_heartbeat_written = False
 
     # ---- persistence -------------------------------------------------------------------
 
@@ -248,9 +267,9 @@ class Runner:
             # A missed beat must not end the job; the next one is due in a few seconds.
             log.warning("heartbeat %s not written: %s", self.heartbeat_seq, error)
 
-    def finish(self, state: str, reason: str, *, exit_code=None, parsed=None, worker_status=None,
-               duration=0.0, tree_empty=None, leftover=0, detail=None) -> int:
-        """result.json first, then the terminal status.json: a terminal status implies a result."""
+    def _build_result_payload(self, state: str, reason: str, *, exit_code=None, parsed=None,
+                              worker_status=None, duration=0.0, tree_empty=None, leftover=0,
+                              detail=None, changes=None) -> tuple:
         parsed = parsed or {}
         requested = self.request["conversation_id"] if self.request else None
         resumed = bool(self.request and self.request["continue_session"])
@@ -272,7 +291,7 @@ class Runner:
         except Exception as error:
             log.warning("failed to build telemetry: %s", error)
             telem = None
-        write_json_atomic(self.paths["result"], {
+        payload = {
             "schema": SCHEMA, "job_id": self.job_id, "worker": worker_name, "state": state,
             "worker_status": worker_status,
             "conversation_id": conversation_id,
@@ -288,9 +307,35 @@ class Runner:
             "stdout_bytes": file_size(self.paths["stdout"]), "stderr_bytes": file_size(self.paths["stderr"]),
             "stderr_tail": read_tail_lines(self.paths["stderr"]) if state != SUCCEEDED else [],
             "telemetry": telem,
-        })
-        if self.started:
+            "changes": changes,
+        }
+        return conversation_id, exit_info, payload
+
+    def _write_result(self, state: str, reason: str, **kwargs) -> tuple:
+        conversation_id, exit_info, payload = self._build_result_payload(state, reason, **kwargs)
+        write_json_atomic(self.paths["result"], payload)
+        return conversation_id, exit_info
+
+    def finish(self, state: str, reason: str, *, exit_code=None, parsed=None, worker_status=None,
+               duration=0.0, tree_empty=None, leftover=0, detail=None, changes=_UNSET,
+               provisional_written: bool = False) -> int:
+        """result.json first, then the terminal status.json: a terminal status implies a result."""
+        if changes is _UNSET:
+            is_execute = self.request is None or self.request.get("kind", "execute") == "execute"
+            changes = _safe_unavailable(reason or "not_scanned", tree_empty) if is_execute else None
+        conversation_id, exit_info, payload = self._build_result_payload(
+            state, reason, exit_code=exit_code, parsed=parsed, worker_status=worker_status,
+            duration=duration, tree_empty=tree_empty, leftover=leftover, detail=detail, changes=changes,
+        )
+        try:
+            write_json_atomic(self.paths["result"], payload)
+        except Exception as error:
+            if not provisional_written:
+                raise
+            log.warning("final result.json write failed, keeping provisional result.json: %s", error)
+        if self.started and not self.final_heartbeat_written:
             self.write_heartbeat(False)
+            self.final_heartbeat_written = True
         self.update_status(state=state, phase=None, ended_at=now_iso(), exit=exit_info,
                            duration_s=round(duration, 1), conversation_id=conversation_id,
                            result_path=self.paths["result"])
@@ -381,6 +426,49 @@ class Runner:
             log.error(detail)
             return self.finish(WORKER_FAILED, "prompt_too_long", detail=detail)
 
+        is_execute = request["kind"] == "execute"
+        if os.path.exists(self.paths["cancel"]):
+            return self.finish(
+                CANCELLED, "cancel",
+                changes=_safe_unavailable("cancelled_before_launch") if is_execute else None,
+            )
+
+        baseline_scan = None
+        baseline_reason = None
+        pre_git = None
+        skip_paths = ()
+        if is_execute:
+            self.update_status(phase="scanning")
+            try:
+                skip_paths = evidence.store_skip_paths(request["working_dir"], self.job_dir)
+                baseline_scan = evidence.scan(
+                    request["working_dir"],
+                    skip_paths,
+                    time.monotonic() + evidence.SCAN_TIMEOUT_S,
+                    cancel_path=self.paths["cancel"],
+                )
+            except evidence.ScanCancelled:
+                return self.finish(CANCELLED, "cancel",
+                                   changes=_safe_unavailable("cancelled_before_launch"))
+            except evidence.ScanTimeout:
+                log.warning("baseline scan timed out")
+                baseline_reason = "baseline_scan_timeout"
+            except Exception as error:
+                log.warning("baseline scan failed: %s", error)
+                baseline_reason = f"baseline_scan_failed: {type(error).__name__}"
+            if baseline_scan is not None:
+                try:
+                    pre_git = evidence.git_state(
+                        request["working_dir"],
+                        deadline=time.monotonic() + evidence.GIT_TIMEOUT_S,
+                    )
+                except Exception as error:
+                    log.warning("baseline git check failed: %s", error)
+                    pre_git = None
+            if os.path.exists(self.paths["cancel"]):
+                return self.finish(CANCELLED, "cancel",
+                                   changes=_safe_unavailable("cancelled_before_launch"))
+
         # stdout/stderr go straight to files: nothing is buffered in this process.
         self.log_files = [open(self.paths["stdout"], "wb"), open(self.paths["stderr"], "wb")]
         self.job = winjob.create_job()
@@ -435,6 +523,9 @@ class Runner:
         log.info("worker ended: reason=%s exit_code=%s leftover=%s tree_empty=%s", reason, exit_code, leftover,
                  tree_empty)
         self._release_processes()
+        if self.started:
+            self.write_heartbeat(False)
+            self.final_heartbeat_written = True
 
         parsed = None
         stdout_bytes = file_size(self.paths["stdout"])
@@ -450,8 +541,64 @@ class Runner:
             state = TIMED_OUT if reason == "timeout" else CANCELLED
             worker_status = None
             exit_code = None  # worker did not exit by itself
-        return self.finish(state, reason, exit_code=exit_code, parsed=parsed, worker_status=worker_status,
-                           duration=duration, tree_empty=tree_empty, leftover=leftover)
+
+        if not is_execute:
+            return self.finish(state, reason, exit_code=exit_code, parsed=parsed,
+                               worker_status=worker_status, duration=duration,
+                               tree_empty=tree_empty, leftover=leftover, changes=None)
+
+        # Crash safety: persist a complete result before the second scan so jobstore recovery
+        # adopts the Worker's outcome if the runner dies while scanning.
+        provisional = _safe_unavailable(
+            "interrupted", tree_empty,
+            not_scanned=baseline_scan.not_scanned if baseline_scan is not None else (),
+            unreadable=baseline_scan.unreadable if baseline_scan is not None else (),
+        )
+        provisional_written = False
+        try:
+            self._write_result(state, reason, exit_code=exit_code, parsed=parsed,
+                               worker_status=worker_status, duration=duration,
+                               tree_empty=tree_empty, leftover=leftover, changes=provisional)
+            provisional_written = True
+        except Exception as error:
+            log.warning("provisional result.json write failed: %s", error)
+
+        if baseline_scan is None:
+            final_changes = _safe_unavailable(baseline_reason or "baseline_scan_failed", tree_empty)
+        else:
+            try:
+                after_scan = evidence.scan(
+                    request["working_dir"],
+                    skip_paths,
+                    time.monotonic() + evidence.SCAN_TIMEOUT_S,
+                )
+                final_changes = evidence.compare(
+                    request["working_dir"],
+                    baseline_scan,
+                    after_scan,
+                    pre_git=pre_git,
+                    tree_empty=tree_empty,
+                    git_deadline=time.monotonic() + evidence.GIT_TIMEOUT_S,
+                )
+            except evidence.ScanTimeout:
+                log.warning("second scan timed out")
+                final_changes = _safe_unavailable(
+                    "second_scan_timeout", tree_empty,
+                    not_scanned=baseline_scan.not_scanned,
+                    unreadable=baseline_scan.unreadable,
+                )
+            except Exception as error:
+                log.warning("second scan failed: %s", error)
+                final_changes = _safe_unavailable(
+                    f"second_scan_failed: {type(error).__name__}", tree_empty,
+                    not_scanned=baseline_scan.not_scanned,
+                    unreadable=baseline_scan.unreadable,
+                )
+
+        return self.finish(state, reason, exit_code=exit_code, parsed=parsed,
+                           worker_status=worker_status, duration=duration,
+                           tree_empty=tree_empty, leftover=leftover, changes=final_changes,
+                           provisional_written=provisional_written)
 
 
 class RunnerStartError(RuntimeError):

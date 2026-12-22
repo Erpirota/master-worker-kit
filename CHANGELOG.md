@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+After every execution job, the bridge now checks the project folder itself and reports which files were really created, modified or deleted while the job ran, alongside the Worker's own claim. Git-ignored changes and any branch or commit movement are shown separately, and hidden control characters or line breaks in file names and claims are made visible. The job ledger also records the number of non-ignored files changed by each execution job.
+
 ## 1.0.0 - 2026-12-19
 
 First release.

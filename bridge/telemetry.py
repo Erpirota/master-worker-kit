@@ -72,6 +72,7 @@ LEDGER_KEYS = (
     "stdout_bytes",
     "stderr_bytes",
     "prompt_transport",
+    "files_changed",
 )
 
 _PARENT_JOB_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
@@ -188,7 +189,7 @@ def normalize_metadata(
 
 
 def ledger_entry(request: Any, status: Any, result: Any) -> dict:
-    """Builds a metadata-only ledger entry with exactly the 34 LEDGER_KEYS.
+    """Builds a metadata-only ledger entry with exactly the keys in LEDGER_KEYS.
 
     Tolerates missing/None/non-dict inputs and legacy/V2 jobs.
     Never includes prompts, responses, or free text logs.
@@ -257,6 +258,19 @@ def ledger_entry(request: Any, status: Any, result: Any) -> dict:
 
     prompt_transport = res.get("prompt_transport") or req.get("prompt_transport")
 
+    changes = res.get("changes") if isinstance(res.get("changes"), dict) else None
+    files_changed: Optional[int] = None
+    if (changes and changes.get("available") is True
+            and changes.get("incomplete") is False
+            and changes.get("unreadable") == []):
+        counts = changes.get("counts") if isinstance(changes.get("counts"), dict) else None
+        if counts is not None:
+            c, m, d, ig = (counts.get("created"), counts.get("modified"),
+                           counts.get("deleted"), counts.get("ignored"))
+            if (all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (c, m, d))
+                    and isinstance(ig, int) and not isinstance(ig, bool) and ig >= 0):
+                files_changed = c + m + d
+
     entry = {
         "schema": SCHEMA,
         "recorded_at": now_iso(),
@@ -292,6 +306,7 @@ def ledger_entry(request: Any, status: Any, result: Any) -> dict:
         "stdout_bytes": stdout_bytes,
         "stderr_bytes": stderr_bytes,
         "prompt_transport": prompt_transport,
+        "files_changed": files_changed,
     }
     return entry
 

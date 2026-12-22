@@ -32,6 +32,7 @@ Worker CLI (`agy.exe` | `claude.exe` | `codex.exe`)
 - **One Active Job per Directory**: Overlapping working directories (same path, parent, or child) share one lock across all Workers.
 - **Per-Worker Session Isolation**: Sessions live in `%LOCALAPPDATA%\master-worker-bridge\sessions.json` with shape `{worker: {normalized_dir: conversation_id}}`. Sessions of different Workers on the same directory never mix.
 - **Read-Only Planning with Persistent Snapshot Guard**: `worker_plan` passes CLI read-only flags where available and takes a `DirectorySnapshot` before launching the Worker, automatically reverting any created, modified, or deleted files (including on restart if the bridge dies mid-turn). Caches and dependencies are never copied. Build directories (`build`, `dist`, `out`, `bin`, `obj`, `target`, `venv`, `env`, `coverage`) are skipped only when git ignores them or they contain `CACHEDIR.TAG` or `pyvenv.cfg`. Other git-ignored files, such as `.env`, stay protected. A copy above `MASTER_WORKER_SNAPSHOT_MAX_MB` (default 1024) is refused before it starts. Symbolic links and junctions are never followed. Created and modified files are moved to `reverted\` in the job directory, not destroyed, because the user may have changed them during the turn.
+- **Observed Change Evidence for Execute Jobs**: Around every `worker_execute` turn, `runner.py` walks `working_dir` via `evidence.scan` (extended-length `os.scandir` + `os.lstat` recording `(size, mtime_ns)`, 30 s limit per scan, never following symlinks or junctions, skipping `IGNORED_DIRS` and any in-tree job store, and leaving paths under unreadable folders or one-sided directory links out of the diff). Scan time counts towards neither `timeout_seconds` nor `turn_duration_s`. Git runs inside a dedicated Job Object using temporary files (never pipes, 10 s shared deadline per side, hooks and `fsmonitor` disabled, `GIT_*` stripped) to add read-only facts (`check-ignore -z --stdin`, repository identity, `HEAD`/branch before and after, `commits_ahead`). Before the second scan starts, `runner.py` writes a `worker_alive: false` heartbeat and a provisional `result.json` (`changes.reason = "interrupted"`) so crash recovery preserves the Worker's answer if the runner dies mid-scan. `worker_poll` prints the observed changes alongside the Worker's quoted `Files changed:` claim without issuing an automatic verdict. Accepted limits: a file rewritten with identical content is listed as modified; a change that keeps both size and `mtime_ns` is missed; concurrent edits by the user or other tools during the job cannot be distinguished from the Worker's.
 - **No Recursive Delegation**:
   1. MCP servers are disabled for `claude` (`--strict-mcp-config`) and `codex` (`-c mcp_servers.<name>.enabled=false` from `$CODEX_HOME/config.toml`).
   2. `Bridge.execute` and `Bridge.plan` walk the Windows process tree (`CreateToolhelp32Snapshot` with creation-time verification against PID reuse) and refuse calls originating inside a `RUNNING` Worker's process tree. They also refuse when `MASTER_WORKER_ACTIVE_JOB`, which the runner sets for its Worker, names a job that is still `RUNNING`.
@@ -48,7 +49,7 @@ Worker CLI (`agy.exe` | `claude.exe` | `codex.exe`)
 | `worker_plan` | Synchronous read-only architectural analysis and planning. | Required: `worker` (`"antigravity"` \| `"claude"` \| `"codex"`), `task` and an absolute `working_dir`. Protected by `DirectorySnapshot` rollback. Stores `conversation_id` for `continue_session=True`. |
 | `worker_execute` | Asynchronous task execution (code, tests, build, up to 3 self-repair attempts). | Required: `worker`, `task` and an absolute `working_dir`. Returns `job_id` immediately. Supports `continue_session`, `conversation_id`, `use_sandbox` (`codex` only, refused for the others), `timeout_seconds` (default 900), `prompt_transport` (`"auto"` \| `"argv"` \| `"file"`), and telemetry metadata. |
 | `worker_poll` | Returns state, heartbeat progress, and terminal `WORKER RESULT`. | `wait_seconds` supports long-polling (0 to 300s). Repeat until `State` is no longer `RUNNING`. |
-| `worker_cancel` | Requests cancellation of a `RUNNING` job. | Runner terminates the entire Worker Job Object tree; state becomes `CANCELLED`. |
+| `worker_cancel` | Requests cancellation of a `RUNNING` job. | Runner terminates the entire Worker Job Object tree and state becomes `CANCELLED`. If the Worker has already ended and the runner is finalizing, the job keeps its own final state. |
 | `worker_jobs` | Lists persistent jobs, newest first. | Optional filters: `state`, `working_dir`, `limit` (default 10, max 200). |
 | `worker_jobs_cleanup` | Deletes old terminal job directories. | `dry_run=True` by default; `older_than_days` default 30 (min 1). Synchronizes telemetry ledger before deleting. |
 | `worker_status` | Checks every Worker CLI concurrently (`--version`), job store counts, per-Worker statistics, recovery summary, and cached sessions. | Reports `ONLINE` if at least one Worker CLI works. |
@@ -65,9 +66,9 @@ Each job resides in `jobs\<job_id>\`:
 |---|---|---|
 | `request.json`, `prompt.txt` | bridge | Worker name, kind, parameters, and full UTF-8 prompt. |
 | `bootstrap.json`, `bootstrap.log` | bootstrapper | Detached runner PID + creation time, pinned bootstrapper PID flag. |
-| `status.json` | runner / recovery | State, phase, `runner` and `worker_process` `(pid, creation_time)`, exit info. |
+| `status.json` | runner / recovery | State, phase (`starting`, `scanning`, `running`, `finalizing`), `runner` and `worker_process` `(pid, creation_time)`, exit info. |
 | `heartbeat.json` | runner | Beat every ~5s: elapsed time, stdout/stderr byte sizes, `worker_alive`. |
-| `result.json` | runner / recovery | Terminal state, `worker_status`, `conversation_id`, `transport` details, `telemetry`, response text. |
+| `result.json` | runner / recovery | Terminal state, `worker_status`, `conversation_id`, `transport` details, `telemetry`, `changes` (`execute` evidence block; `null` for plans), response text. |
 | `stdout.log`, `stderr.log`, `runner.log` | Worker / runner | Streamed raw output logs (never buffered in memory). |
 | `snapshot\`, `snapshot.json`, `rollback.json`, `reverted\` | bridge | Plans only: workspace copy (deleted after the rollback), its manifest, the rollback record, and the files it took away. |
 | `cancel.request` | bridge | Persistent cancellation signal read by the runner loop. |
@@ -92,7 +93,7 @@ The MCP server holds no in-memory job state. On startup and on every `worker_pol
 ## Telemetry
 
 - **`telemetry` block in `result.json`**: Records normalized `num_turns`, `usage` (`input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_tokens`; unknown values are `null`, never `0`), character lengths, and stream byte counts.
-- **Append-only Ledger**: `<store_root>\telemetry\jobs.jsonl` records 34 metadata-only keys (including `kind` and `worker`; never prompts, responses, or full directory paths) under a byte-range file lock with deduplication on read. `python bridge.py --stats` and `worker_status` summarize it per Worker; the rework share counts only jobs started with `round`.
+- **Append-only Ledger**: `<store_root>\telemetry\jobs.jsonl` records metadata-only keys (including `kind`, `worker`, and `files_changed` — the exact count of non-ignored changed files when complete and readable, or `null` when unknown; never prompts, responses, or full directory paths) under a byte-range file lock with deduplication on read. `python bridge.py --stats` and `worker_status` summarize it per Worker; the rework share counts only jobs started with `round`.
 
 ---
 
@@ -102,6 +103,7 @@ The MCP server holds no in-memory job state. On startup and on every `worker_pol
 - `bridgecore.py` — Core job orchestration, session map, `DirectorySnapshot`, prompts, and formatting.
 - `workers.py` — `AntigravityWorker`, `ClaudeWorker`, `CodexWorker` adapters and environment sanitizer.
 - `runner.py` — Independent per-job runner process.
+- `evidence.py` — Observed filesystem (`os.scandir` + `os.lstat`) and read-only Git change evidence for `execute` jobs.
 - `bootstrap.py` — Short-lived intermediate launcher isolating runner parent PIDs.
 - `jobstore.py` — Atomic JSON persistence, directory locks, conservative crash recovery, and cleanup.
 - `winjob.py` — `ctypes` Windows Job Objects, suspended process creation, and Toolhelp32 ancestor walk.

@@ -126,6 +126,8 @@ Ask in plain language, for example:
 4. `worker_poll` is called until the job ends.
 5. The Master verifies the result, then approves it or sends rework to the same session.
 
+After every `worker_execute` job, `worker_poll` reports which files in the working directory were really created, modified or deleted while the job ran (together with Git-ignored changes and any branch or `HEAD` movement), next to the Worker's own `Files changed:` claim. Nothing outside the working directory is checked, and dependency folders, caches, `.git` and linked folders are skipped; if a scan takes more than 30 seconds, no file list is given. Accepted limits: a file rewritten with identical content is listed as modified, a change that keeps the same size and modification timestamp is missed, and edits made by the user during the job cannot be told apart from the Worker's.
+
 To run two jobs at once, give each its own `git worktree`: the bridge allows one job per directory, subdirectories included.
 
 `worker_status` also compares the Workers on your own past jobs: claimed success, rework rounds, average time and tokens. From a terminal: `python bridge/bridge.py --stats`.
