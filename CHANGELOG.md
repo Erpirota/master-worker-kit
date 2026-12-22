@@ -16,6 +16,12 @@ After every execution job, the bridge now checks the project folder itself and r
 
 You can now choose the model and the reasoning effort of a job or a plan (`model` and `effort`, or `--model` and `--effort` from a terminal). The report shows what was requested next to the models the CLI says it used, which only Claude reports, and Claude's warning when it does not know the effort. Without them the CLI decides, as before.
 
+There is now an installer: `python install.py`. It sets up the skills, the instructions and the bridge for every client it finds, shows its plan first, asks before replacing anything of yours and keeps a backup.
+
+The bridge now works from a Python virtual environment. Before, its jobs could not start there.
+
+After an update, restart the client: until then it keeps using the old version of the bridge.
+
 ## 1.0.0 - 2026-12-19
 
 First release.

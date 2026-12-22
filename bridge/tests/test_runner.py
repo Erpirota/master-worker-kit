@@ -22,7 +22,7 @@ sys.path.insert(0, ROOT)
 import runner  # noqa: E402
 import winjob  # noqa: E402
 
-PY = sys.executable
+PY = getattr(sys, "_base_executable", None) or sys.executable    # in a venv sys.executable is a redirector with its own PID
 RUNNER = os.path.join(ROOT, "runner.py")
 FAKE_WORKER = os.path.join(ROOT, "tests", "fake_worker.py")
 TREE = ("worker", "child", "grandchild")

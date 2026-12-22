@@ -24,7 +24,7 @@ import jobstore  # noqa: E402
 import runner  # noqa: E402
 import winjob  # noqa: E402
 
-PY = sys.executable
+PY = getattr(sys, "_base_executable", None) or sys.executable    # in a venv sys.executable is a redirector with its own PID
 FAKE_WORKER = os.path.join(ROOT, "tests", "fake_worker.py")
 OLD = "2020-01-01T00:00:00.000Z"
 

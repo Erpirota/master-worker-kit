@@ -35,7 +35,7 @@ with mock.patch.dict(os.environ, LOCALAPPDATA=_import_store.name):
 import winjob  # noqa: E402
 from bridgecore import BridgeError  # noqa: E402
 
-PY = sys.executable
+PY = getattr(sys, "_base_executable", None) or sys.executable    # in a venv sys.executable is a redirector with its own PID
 FAKE_WORKER = os.path.join(ROOT, "tests", "fake_worker.py")
 OLD = "2020-01-01T00:00:00.000Z"
 JOB_ID_RE = re.compile(r"Job ID\*\*: `([0-9a-f]{32})`")

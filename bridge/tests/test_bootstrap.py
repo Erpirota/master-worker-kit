@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+import venv
 from ctypes import wintypes as w
 from unittest import mock
 
@@ -35,7 +36,7 @@ import winjob  # noqa: E402
 from bridgecore import BridgeError  # noqa: E402
 from test_bridgecore import BridgeTestCase, wait_for  # noqa: E402
 
-PY = sys.executable
+PY = getattr(sys, "_base_executable", None) or sys.executable    # in a venv sys.executable is a redirector with its own PID
 BOOTSTRAP = os.path.join(ROOT, "bootstrap.py")
 SYSTEM32 = os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32")
 TASKKILL = os.path.join(SYSTEM32, "taskkill.exe")
@@ -397,6 +398,27 @@ class OutcomeTests(BootstrapTestCase):
         view = self.finished(started["job_id"])
         self.assertEqual(view["state"], "SUCCEEDED")
         self.assertEqual(self.run_job(work)["state"], "SUCCEEDED")
+
+
+class VirtualEnvironmentTests(BootstrapTestCase):
+    def test_job_started_by_a_bridge_in_a_venv_succeeds(self):
+        folder = os.path.join(self.tmp, "venv")
+        venv.create(folder, with_pip=False)
+        python = os.path.join(folder, "Scripts", "python.exe")
+        code = "import sys; assert sys.prefix != sys.base_prefix\n" + SERVER_SCRIPT.format(root=ROOT)
+        # The Worker is the venv's redirector too, as a Worker installed in a venv would be.
+        args = {"bridge": dict(self.bridge_args(), worker_path=python), "work": self.workdir()}
+        server = subprocess.Popen([python, "-c", code, json.dumps(args)], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(server.communicate)
+        self.addCleanup(subprocess.run, [TASKKILL, "/PID", str(server.pid), "/T", "/F"], capture_output=True)
+        line = server.stdout.readline()
+        self.assertTrue(line.strip(), "no job was started")
+        info = json.loads(line)
+        self.assertEqual(info["runner"]["confirmed"], "recorded")
+        self.assertEqual(ref_of(self.status(info["job_id"])["runner"]), ref_of(info["runner"]))
+        view = self.finished(info["job_id"])
+        self.assertEqual((view["state"], view["worker_status"]), ("SUCCEEDED", "SUCCESS"), view)
 
 
 class RecoveryTests(BootstrapTestCase):

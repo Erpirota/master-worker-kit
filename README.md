@@ -30,6 +30,7 @@ flowchart LR
 | `skills/` | Five skills for the Master |
 | `bridge/` | MCP server that runs the Worker's CLI as a persistent background job |
 | `templates/MASTER.md` | Global instructions for the Master, the same for every client |
+| `install.py` | Installer for the three clients |
 
 | Skill | Purpose |
 |---|---|
@@ -75,45 +76,42 @@ The skills are plain Markdown and work on any system, but they refer to the brid
 
 ## Install
 
-Run in PowerShell from the root of this repository, then follow the section for each client you want to use as **Master**. Copying overwrites skills with the same name.
+Run in PowerShell from the root of this repository:
 
 ```powershell
-python -m pip install -r bridge/requirements.txt
+python install.py --dry-run   # shows the plan and changes nothing
+python install.py
 ```
 
-**Claude Code**
+The installer sets up every client it finds: the five skills, the instructions and the registration of the bridge. It installs what is missing. If something of yours would be replaced, such as a different skill with the same name, it asks first and keeps your version in `%LOCALAPPDATA%\master-worker-bridge\backups`. Text outside its own block in your instruction file is never changed. If the `mcp` package is missing, it asks before running `pip`.
 
-```powershell
-New-Item -ItemType Directory -Force "$HOME\.claude\skills" | Out-Null
-Copy-Item -Recurse -Force skills\* "$HOME\.claude\skills\"
-claude mcp add --scope user master-worker -- python "$PWD\bridge\server.py"
-```
+| Option | Effect |
+|---|---|
+| `--client claude` | Only this client (`claude`, `codex` or `antigravity`); repeat it for more than one |
+| `--default-worker codex` | Sets the `Default Worker` line; without it, your present choice is kept |
+| `--yes` | Answers yes to every question |
 
-Add `templates/MASTER.md` to `~/.claude/CLAUDE.md`.
+The exit code is 0 when all is done, 1 after an error and 2 when something was skipped. Then restart the client and ask it to call `worker_status`. To update, pull the new version, run the installer again and restart the client.
 
-**Codex**
+The bridge is registered with the Python that runs the installer. A virtual environment works too: run `install.py` with its `python.exe`, and keep both that environment and this folder where they are.
 
-```powershell
-New-Item -ItemType Directory -Force "$HOME\.agents\skills" | Out-Null
-Copy-Item -Recurse -Force skills\* "$HOME\.agents\skills\"
-codex mcp add master-worker -- python "$PWD\bridge\server.py"
-```
+### By hand
 
-Add `templates/MASTER.md` to `~/.codex/AGENTS.md`.
+Run `python -m pip install -r bridge/requirements.txt`, then for each client:
 
-**Antigravity**
+1. Copy the folders in `skills/` to the client's skills folder.
+2. Add `templates/MASTER.md` to its instruction file, between the lines `<!-- master-worker-kit:start -->` and `<!-- master-worker-kit:end -->`, and set the `Default Worker` line.
+3. Register the bridge and restart the client.
 
-```powershell
-New-Item -ItemType Directory -Force "$HOME\.gemini\config\skills" | Out-Null
-Copy-Item -Recurse -Force skills\* "$HOME\.gemini\config\skills\"
-agy mcp add master-worker python "$PWD\bridge\server.py"
-```
+| Client | Skills | Instructions | Registration |
+|---|---|---|---|
+| Claude Code | `~/.claude/skills` | `~/.claude/CLAUDE.md` | `claude mcp add --scope user master-worker -- python "$PWD\bridge\server.py"` |
+| Codex | `~/.agents/skills` | `~/.codex/AGENTS.md` | `codex mcp add master-worker -- python "$PWD\bridge\server.py"` |
+| Antigravity | `~/.gemini/config/skills` | `~/.gemini/GEMINI.md` | `agy mcp add master-worker python "$PWD\bridge\server.py"` |
 
-Add `templates/MASTER.md` to `~/.gemini/GEMINI.md`.
+### Uninstall
 
-In each copy, set the `Default Worker` line. Then restart the client and ask it to call `worker_status`.
-
-To uninstall, run `claude mcp remove --scope user master-worker`, `codex mcp remove master-worker` or `agy mcp remove master-worker`, then delete the five skill folders, the text you added and `%LOCALAPPDATA%\master-worker-bridge`.
+Run `claude mcp remove --scope user master-worker`, `codex mcp remove master-worker` or `agy mcp remove master-worker`. Then delete the five skill folders and the text between the two `master-worker-kit` lines, those lines included. `%LOCALAPPDATA%\master-worker-bridge` holds the jobs and the installer's backups: take what you need from `backups` before deleting it.
 
 ## Use
 

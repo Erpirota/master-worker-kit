@@ -733,7 +733,12 @@ def confirm_runner(job_dir: str, pid: int, creation_time: int, timeout: float = 
         time.sleep(CONFIRM_POLL_S)
 
 
-def start_runner(job_dir: str, python: str = sys.executable, bootstrap_timeout: float = BOOTSTRAP_TIMEOUT_S,
+# In a venv sys.executable is a redirector: the PID it is launched with is not the PID that runs the
+# script. The bootstrapper and the runner use only the standard library, so the base Python will do.
+BASE_PYTHON = getattr(sys, "_base_executable", None) or sys.executable
+
+
+def start_runner(job_dir: str, python: str = BASE_PYTHON, bootstrap_timeout: float = BOOTSTRAP_TIMEOUT_S,
                  confirm_timeout: float = RUNNER_CONFIRM_TIMEOUT_S) -> dict:
     """Starts an independent runner for job_dir through the bootstrapper and returns
     {"pid", "creation_time", "confirmed", "bootstrapper"} of the real runner once it is verified.

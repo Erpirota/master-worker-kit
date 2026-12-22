@@ -8,6 +8,8 @@ Windows-native MCP server (`master-worker`) and CLI that allow any MCP client ac
 
 Built on the Python standard library plus `mcp` 2.x.
 
+The bridge can run from a virtual environment. There `python.exe` is a redirector that starts the base Python as a second process, so its PID is not the one that runs the script. `bootstrap.py` and `runner.py` are therefore started with the base Python (`sys._base_executable`): they use only the standard library.
+
 ---
 
 ## Architecture
